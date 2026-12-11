@@ -30,6 +30,7 @@
 #include "transport_quic.h"
 
 #include "decoy.h"
+#include "proxy_proto.h"
 
 #ifdef HAVE_OPENSSL
 #include "tls.h"
@@ -447,9 +448,10 @@ bool transport_read_config(void) {
 
 #endif
 
-	/* Re-read the decoy config so HttpsDecoyRoot/HttpsDecoyUpstream changes take
+	/* Re-read the decoy and PROXY protocol configs so changes take
 	   effect on reload (this runs on every setup_myself_reloadable). */
 	decoy_read_config();
+	proxy_proto_read_config();
 
 	/* Reset cached candidate lists on all outgoing connections so a reload
 	   of global or per-node PreferredTransports takes effect on the next dial. */
@@ -628,9 +630,10 @@ void transport_advertise_port(const char *key, int port) {
 }
 
 bool transport_init(void) {
-	/* The plain-HTTP decoy path needs the decoy config even when the https
-	   carrier's init (which also reads it) is not run. Idempotent. */
+	/* The plain-HTTP decoy and PROXY protocol paths need their config even
+	   before the https carrier's init runs. Idempotent. */
 	decoy_read_config();
+	proxy_proto_read_config();
 
 	for(int i = 0; i < TRANSPORT_MAX; i++) {
 		if(transports[i].init && (transport_accept_mask & TRANSPORT_BIT(i))) {
@@ -1180,7 +1183,13 @@ static bool front_expired(connection_t *c) {
 
 static void front_close_undecided(connection_t *c) {
 	logger(DEBUG_CONNECTIONS, LOG_INFO, "Front: %s sent no recognisable preamble within %d s; closing", c->hostname, FRONT_DEADLINE);
-	c->status.tarpit = true;
+
+	if(c->status.web_front) {
+		c->status.no_tarpit = true;
+	} else {
+		c->status.tarpit = true;
+	}
+
 	terminate_connection(c, false);
 }
 
@@ -1221,6 +1230,16 @@ static void front_park(connection_t *c) {
 	if(!front_poll_timer.cb) {
 		timeout_add(&front_poll_timer, front_poll, NULL, &tv);
 	}
+}
+
+bool transport_front_park_or_expire(connection_t *c) {
+	if(front_expired(c)) {
+		front_close_undecided(c);
+		return false;
+	}
+
+	front_park(c);
+	return false;
 }
 
 bool transport_front_dispatch(connection_t *c) {

@@ -105,6 +105,8 @@ TRANSPORT_OPTIONS: tuple[OptionSpec, ...] = (
                "TCP port of the HTTPS front; empty = auto (443 if listening, off on Port=0), 0 = off", "https"),
     OptionSpec("HttpsPortPublic", "front_port", 0,
                "External TCP port advertised for the HTTPS front (0 = HttpsPort)", "https"),
+    OptionSpec("HttpsProxyProtocol", "bool", False,
+               "Expect HAProxy PROXY protocol v1/v2 on HttpsPort behind a local reverse proxy (default: no)", "https"),
     OptionSpec("HttpsSni", "str", "",
                "SNI hostname sent when dialing the HTTPS front", "https"),
     OptionSpec("TlsCert", "path", "",

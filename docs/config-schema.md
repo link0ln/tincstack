@@ -201,6 +201,11 @@ networks:
                                     # QuicPort). Unset = advertise the bound port.
                                     # Only for a front that is listening; per
                                     # node, never carried by an invitation.
+      HttpsProxyProtocol: no        # yes = expect HAProxy PROXY protocol v1/v2
+                                    # header on HttpsPort from a local/private
+                                    # L4 SNI proxy (Angie/Nginx); public WAN
+                                    # proxy sources are refused. Per node, not
+                                    # propagated.
       QuicSni: cdn.example.net      # SNI the quic DIAL presents; default = HttpsSni,
                                     # else the peer's Address if it is a hostname,
                                     # else none
@@ -518,7 +523,7 @@ carries, beyond upstream tinc's `Name`/`NetName`/`ConnectTo`:
   execute anything qualify. `HttpsDecoyRoot`, `HttpsDecoyUpstream`,
   `TlsCert`/`TlsKey` and per-node settings (`Port`, `ConnectTo`,
   `PreferredTransports`, `AllowPlainMeta`, `HttpsPortPublic`,
-  `QuicPortPublic`, …) are deliberately not propagated;
+  `HttpsProxyProtocol`, `QuicPortPublic`, …) are deliberately not propagated;
 - the invitee's address from the pool: `Subnet = a.b.c.d/32` (its host record)
   and `Ifconfig = a.b.c.d/<pool prefix>` (its interface address);
 - the inviter's own host record, with a `Port` line guaranteed (the inviter's

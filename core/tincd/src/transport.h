@@ -248,6 +248,10 @@ bool transport_local_address(struct connection_t *c, sockaddr_t *sa);
    is now a tinc connection and the caller may go on reading meta data. */
 bool transport_front_dispatch(struct connection_t *c);
 
+/* Park an undecided inbound front/PROXY-protocol connection on the shared
+   200 ms poll timer, or close it cleanly once FRONT_DEADLINE has passed. */
+bool transport_front_park_or_expire(struct connection_t *c);
+
 /* Front ports (docs/transports.md §3.1). The https and quic fronts listen on
    443 by default -- a separate listener next to the tinc port, which keeps
    plain and obfs -- on a node that accepts inbound connections (Port is not

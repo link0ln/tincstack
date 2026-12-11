@@ -62,8 +62,14 @@ typedef struct decoy_origin_t {
 	char addr[64];          /* local address, for a request without Host */
 } decoy_origin_t;
 
+struct connection_t;
+
 /* Fill `at' for a connected socket. */
 void decoy_origin_of(int fd, bool tls, decoy_origin_t *at);
+
+/* Fill `at' for a connection, honouring external PROXY protocol dst address
+   when present so redirects never leak an internal loopback backend port. */
+void decoy_origin_of_conn(const struct connection_t *c, bool tls, decoy_origin_t *at);
 
 #define DECOY_FIELD_MAX 1024    /* longest request field value kept */
 #define DECOY_PATH_MAX 4096

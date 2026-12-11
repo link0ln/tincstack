@@ -1311,6 +1311,7 @@ dies before it activates advances to the next candidate automatically (§2).
 | `HttpsPort` | `443` on a listening node, none with `Port = 0` | TCP listener for the https front only (§3.1); advertised in the own host record, where it is the port peers dial; `0` = off |
 | `QuicPort` | `443` on a listening node, none with `Port = 0` | UDP listener for the quic front only (§3.1); advertised like `HttpsPort`; `0` = off |
 | `HttpsPortPublic` / `QuicPortPublic` | (unset) = advertise the bound port | the port advertised for a listening front behind a port forward to another external port (§3.1); per node, not propagated |
+| `HttpsProxyProtocol` | `no` | `yes` = parse HAProxy PROXY protocol v1/v2 headers on `HttpsPort` from loopback/private L4 SNI reverse proxies (Angie/Nginx); rewrites peer endpoint & decoy origin without leaking backend port; per node, not propagated |
 | `QuicSni` | `HttpsSni`, else peer `Address` if a name | SNI the quic dial presents |
 | `QuicAlpn` | `h3` | ALPN offered/required by the quic carrier |
 

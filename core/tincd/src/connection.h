@@ -70,6 +70,9 @@ typedef union connection_status_t {
 		bool we_dialled: 1;             /* 1 if this connection was originally initiated by us */
 		bool tier_rejected: 1;          /* 1 if closed cleanly by TierGate admission/redirect policy */
 		bool tier_managed_by_peer: 1;   /* 1 if remote TierGate accepted fallback and manages failback */
+		bool proxy_proto_pending: 1;    /* 1 if awaiting HAProxy PROXY protocol header before front dispatch */
+		bool via_local_proxy: 1;        /* 1 if accepted TCP socket came from loopback (TCP_INFO is local hop) */
+		bool has_proxy_dst: 1;          /* 1 if proxy_dst_address holds external destination from PROXY header */
 	};
 	uint32_t value;
 } connection_status_t;
@@ -106,6 +109,7 @@ typedef struct connection_t {
 
 	union sockaddr_t address;       /* his real (internet) ip and active carrier port */
 	union sockaddr_t base_address;  /* base Address ip:port before carrier-specific port override */
+	union sockaddr_t proxy_dst_address; /* external dst ip:port from HAProxy PROXY protocol header */
 	int protocol_major;             /* used protocol */
 	int protocol_minor;             /* used protocol */
 

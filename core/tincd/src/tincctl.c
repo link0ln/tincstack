@@ -3500,6 +3500,7 @@ const var_t variables[] = {
 	/* The front ports peers reach from outside when they differ from the
 	   bound ones (a port forward). Per node: not VAR_SAFE, not propagated. */
 	{"HttpsPortPublic", VAR_SERVER},
+	{"HttpsProxyProtocol", VAR_SERVER},
 	{"QuicPortPublic", VAR_SERVER},
 	{"ObfsPortPublic", VAR_SERVER},
 	{"QuicSni", VAR_SERVER | VAR_SAFE},

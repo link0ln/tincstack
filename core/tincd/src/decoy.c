@@ -2044,6 +2044,40 @@ void decoy_origin_of(int fd, bool tls, decoy_origin_t *at) {
 	snprintf(at->addr, sizeof(at->addr), sa.sa.sa_family == AF_INET6 ? "[%s]" : "%s", host);
 }
 
+void decoy_origin_of_conn(const connection_t *c, bool tls, decoy_origin_t *at) {
+	if(!c) {
+		memset(at, 0, sizeof(*at));
+		at->tls = tls;
+		at->port = tls ? 443 : 80;
+		return;
+	}
+
+	decoy_origin_of(c->socket, tls, at);
+
+	if(!c->status.has_proxy_dst) {
+		return;
+	}
+
+	const sockaddr_t *dst = &c->proxy_dst_address;
+	socklen_t salen = 0;
+
+	if(dst->sa.sa_family == AF_INET) {
+		at->port = ntohs(dst->in.sin_port);
+		salen = sizeof(dst->in);
+	} else if(dst->sa.sa_family == AF_INET6) {
+		at->port = ntohs(dst->in6.sin6_port);
+		salen = sizeof(dst->in6);
+	} else {
+		return;
+	}
+
+	char host[NI_MAXHOST] = "";
+
+	if(!getnameinfo(&dst->sa, salen, host, sizeof(host), NULL, 0, NI_NUMERICHOST)) {
+		snprintf(at->addr, sizeof(at->addr), dst->sa.sa_family == AF_INET6 ? "[%s]" : "%s", host);
+	}
+}
+
 /* ---- upstream proxy (event-driven) --------------------------------------- */
 
 /* Rewrite the request head for the upstream as nginx's proxy_pass does
@@ -2861,7 +2895,7 @@ static void plain_prepare_write(plain_decoy_t *p, char *resp, size_t len) {
 	} else {
 		free(resp);
 		decoy_origin_t at;
-		decoy_origin_of(p->c->socket, false, &at);
+		decoy_origin_of_conn(p->c, false, &at);
 		resp = decoy_respond_503(&at, &len);
 
 		if(decoy_budget_acquire(len)) {
@@ -2939,7 +2973,7 @@ static void plain_pump(plain_decoy_t *p) {
 				plain_prepare_write(p, resp, len);
 			} else {
 				decoy_origin_t at;
-				decoy_origin_of(c->socket, false, &at);
+				decoy_origin_of_conn(c, false, &at);
 				p->state = PS_FETCHING;
 				io_set(&c->io, 0); /* nothing to do on the client socket meanwhile */
 				p->fetch = decoy_fetch_start(p->req, p->rlen, &at, plain_fetched, p);

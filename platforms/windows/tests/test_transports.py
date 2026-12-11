@@ -73,6 +73,10 @@ def test_front_ports_zero_is_off_not_an_error():
     # The core reads 0 as "no front" (transport_front_port); the editor must let it through.
     assert tr.validate({"HttpsPort": 0, "QuicPort": 0, "ObfsPort": 0}) == []
     assert tr.changes({}, {"HttpsPort": 0}) == {"HttpsPort": 0}
+    assert tr.effective({})["HttpsProxyProtocol"] is False
+    assert tr.validate({"HttpsProxyProtocol": True}) == []
+    assert tr.changes({}, {"HttpsProxyProtocol": False}) == {}
+    assert tr.changes({}, {"HttpsProxyProtocol": True}) == {"HttpsProxyProtocol": True}
 
 
 def test_host_preferred_transport_read_and_write():

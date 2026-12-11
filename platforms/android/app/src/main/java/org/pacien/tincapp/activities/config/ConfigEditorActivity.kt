@@ -1481,6 +1481,12 @@ class ConfigEditorActivity : BaseActivity() {
         valuePresets = { listOf("0", "443", "8443") },
       ),
       KeySpec(
+        name = "HttpsProxyProtocol",
+        description = "Expect HAProxy PROXY protocol v1/v2 on HttpsPort behind a local reverse proxy",
+        defaultSuggestion = "no",
+        valuePresets = BOOL_PRESETS,
+      ),
+      KeySpec(
         name = "QuicPort",
         description = "Local QUIC listener port (0 = disabled)",
         defaultSuggestion = "0",

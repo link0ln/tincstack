@@ -88,6 +88,13 @@ static bool connection_is_loopback(const connection_t *c) {
 		return false;
 	}
 
+	/* Connections accepted from loopback behind a local L4 proxy (e.g. Angie
+	   with HttpsProxyProtocol = yes) rewrite c->address to the client's real
+	   WAN IP, while c->socket still terminates on loopback (0.2 ms TCP_INFO). */
+	if(c->status.via_local_proxy) {
+		return true;
+	}
+
 	if(c->address.sa.sa_family == AF_INET) {
 		return (ntohl(c->address.in.sin_addr.s_addr) >> 24) == 127U;
 	}

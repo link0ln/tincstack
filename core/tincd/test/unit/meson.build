@@ -98,6 +98,9 @@ tests = {
     'code': 'test_tier_gate.c',
     'mock': ['send_request', 'send_ping', 'terminate_connection'],
   },
+  'proxy_proto': {
+    'code': 'test_proxy_proto.c',
+  },
 }
 
 # httpc.c is compiled only with OpenSSL (it is the ACME client's transport).

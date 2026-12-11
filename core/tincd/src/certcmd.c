@@ -191,6 +191,11 @@ static void print_san(X509 *cert) {
 }
 
 static int cmd_status(void) {
+	if(!yamlconf_path || !yamlconf_global) {
+		fprintf(stderr, "tinc cert needs a YAML config; this network uses a confbase tree or absent file.\n");
+		return 1;
+	}
+
 	const char *pem = yamlconf_key_pem(yamlconf_global, netname, "tls_cert");
 	const char *domain = opt("CertDomain", NULL);
 
@@ -429,6 +434,11 @@ static int issue(bool staging, bool forced, bool renew_only) {
 }
 
 static int check(void) {
+	if(!yamlconf_path || !yamlconf_global) {
+		fprintf(stderr, "tinc cert needs a YAML config; this network uses a confbase tree or absent file.\n");
+		return 1;
+	}
+
 	acme_params_t p = {
 		.domain = opt("CertDomain", NULL),
 		.cf_token = opt("CloudflareToken", NULL),

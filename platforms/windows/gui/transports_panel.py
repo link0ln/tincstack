@@ -141,6 +141,10 @@ class TransportsPanel(QtWidgets.QWidget):
         self.https_port.setToolTip(tr.SPEC_BY_NAME["HttpsPort"].help)
         self.https_port.valueChanged.connect(self.changed)
         hf.addRow("HttpsPort:", self.https_port)
+        self.https_proxy_proto = QtWidgets.QCheckBox("Expect HAProxy PROXY protocol v1/v2 on HttpsPort (behind local reverse proxy)")
+        self.https_proxy_proto.setToolTip(tr.SPEC_BY_NAME["HttpsProxyProtocol"].help)
+        self.https_proxy_proto.stateChanged.connect(self.changed)
+        hf.addRow("", self.https_proxy_proto)
         self.paths: dict[str, QtWidgets.QLineEdit] = {}
         for name in ("TlsCert", "TlsKey", "HttpsDecoyRoot"):
             row = QtWidgets.QHBoxLayout()
@@ -235,6 +239,8 @@ class TransportsPanel(QtWidgets.QWidget):
         self.magic.setText(str(eff["ObfsInitMagicHeader"]))
         hp_raw = str(eff["HttpsPort"]).strip()
         self.https_port.setValue(int(hp_raw) if hp_raw.isdigit() else -1)
+        hpp = tr._as_bool(eff.get("HttpsProxyProtocol", False))
+        self.https_proxy_proto.setChecked(False if hpp is None else hpp)
         for name, le in self.paths.items():
             le.setText(str(eff[name] or ""))
         self.decoy_upstream.setText(str(eff["HttpsDecoyUpstream"] or ""))
@@ -276,6 +282,7 @@ class TransportsPanel(QtWidgets.QWidget):
             "ExitNode": self.exit_node.text().strip(),
             "ObfsInitMagicHeader": self.magic.text().strip() or "0",
             "HttpsPort": "" if hp_val < 0 else hp_val,
+            "HttpsProxyProtocol": bool(self.https_proxy_proto.isChecked()),
             "HttpsDecoyUpstream": self.decoy_upstream.text().strip(),
             "QuicPort": "" if qp_val < 0 else qp_val,
         }

@@ -41,6 +41,9 @@
 #   CERT_RENEW_INTERVAL  seconds between those checks (default 43200 = 12 h)
 #   PERSIST_TUN     boolean (yes/no/1/0): map to options.PersistTun and keep the
 #                   TUN/TAP interface + its kernel routes persistent across restarts
+#   HTTPS_PROXY_PROTOCOL  boolean (yes/no/1/0): map to options.HttpsProxyProtocol
+#                   so HttpsPort accepts HAProxy PROXY protocol v1/v2 headers from
+#                   a local L4 SNI reverse proxy (Angie/Nginx).
 #
 # PORT: `Port` is a server variable in this core (options.Port, the place
 # zeroconf and join write it); the daemon and `tinc invite` rank it above a
@@ -62,6 +65,7 @@ LOG_LEVEL=${LOG_LEVEL:-1}
 CERT_RENEW=${CERT_RENEW:-1}
 CERT_RENEW_INTERVAL=${CERT_RENEW_INTERVAL:-43200}
 PERSIST_TUN=${PERSIST_TUN:-}
+HTTPS_PROXY_PROTOCOL=${HTTPS_PROXY_PROTOCOL:-}
 
 YAML=$CONFIG_DIR/tinc.yaml
 RUNDIR=$CONFIG_DIR/$NETNAME          # the daemon's runtime dir in YAML mode
@@ -319,6 +323,26 @@ elif (( ! fresh )) && env_state_has PERSIST_TUN; then
         log "PERSIST_TUN unset: cleared env-managed options.PersistTun"
     fi
     env_state_del PERSIST_TUN
+fi
+
+if [[ -n $HTTPS_PROXY_PROTOCOL ]]; then
+    case ${HTTPS_PROXY_PROTOCOL,,} in
+        1|yes|true|on) pp_val=yes ;;
+        0|no|false|off) pp_val=no ;;
+        *)
+            log "invalid HTTPS_PROXY_PROTOCOL '$HTTPS_PROXY_PROTOCOL': expected boolean (yes/no/1/0/true/false)"
+            exit 1
+            ;;
+    esac
+    cli set HttpsProxyProtocol "$pp_val"
+    env_state_add HTTPS_PROXY_PROTOCOL
+    log "options.HttpsProxyProtocol = $pp_val"
+elif (( ! fresh )) && env_state_has HTTPS_PROXY_PROTOCOL; then
+    if [[ -n $(cli get HttpsProxyProtocol 2>/dev/null || true) ]]; then
+        cli del HttpsProxyProtocol >/dev/null 2>&1 || true
+        log "HTTPS_PROXY_PROTOCOL unset: cleared env-managed options.HttpsProxyProtocol"
+    fi
+    env_state_del HTTPS_PROXY_PROTOCOL
 fi
 
 address_args=()

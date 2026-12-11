@@ -33,6 +33,7 @@
 #include "net.h"
 #include "netutl.h"
 #include "protocol.h"
+#include "proxy_proto.h"
 #include "utils.h"
 #include "xalloc.h"
 
@@ -726,6 +727,13 @@ static void handle_meta_io(void *data, int flags) {
 	if(flags & IO_WRITE) {
 		handle_meta_write(c);
 	} else {
+		/* An inbound TCP connection behind a local L4 proxy (HttpsProxyProtocol)
+		   first parses and consumes the HAProxy PROXY v1/v2 header before
+		   transport_front_dispatch() peeks the untouched TLS ClientHello. */
+		if(c->status.proxy_proto_pending && !proxy_proto_dispatch(c)) {
+			return;
+		}
+
 		/* An inbound TCP connection is classified by the front before its
 		   bytes are treated as tinc meta traffic. Until it is classified we
 		   only peek; a client that never sends a recognisable preamble is
@@ -1118,6 +1126,19 @@ static void accept_meta_connection(listen_socket_t *l, bool tls_only) {
 
 	sockaddrunmap(&sa);
 
+	bool local_peer = is_local_connection(&sa);
+	bool expect_proxy = tls_only && https_proxy_protocol;
+
+	if(expect_proxy && !proxy_proto_trusted_source(&sa)) {
+		char *untrusted = sockaddr2hostname(&sa);
+		logger(DEBUG_CONNECTIONS, LOG_WARNING,
+		       "HttpsPort: refusing connection from untrusted proxy source %s (HttpsProxyProtocol = yes)",
+		       untrusted);
+		free(untrusted);
+		closesocket(fd);
+		return;
+	}
+
 	if(tls_only) {
 		/* A web server's port: no tarpit (a prober opening a dozen
 		   connections would find sockets that never answer), a cap on
@@ -1127,7 +1148,7 @@ static void accept_meta_connection(listen_socket_t *l, bool tls_only) {
 			closesocket(fd);
 			return;
 		}
-	} else if(!is_local_connection(&sa) && check_tarpit(&sa, fd)) {
+	} else if(!local_peer && check_tarpit(&sa, fd)) {
 		return;
 	}
 
@@ -1144,8 +1165,12 @@ static void accept_meta_connection(listen_socket_t *l, bool tls_only) {
 	c->status.front_pending = true;
 	c->status.front_tls_only = tls_only;
 	c->status.web_front = tls_only;
+	c->status.via_local_proxy = local_peer;
+	c->status.proxy_proto_pending = expect_proxy;
 
-	logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Connection from %s", c->hostname);
+	if(!expect_proxy) {
+		logger(DEBUG_CONNECTIONS, LOG_NOTICE, "Connection from %s", c->hostname);
+	}
 
 	io_add(&c->io, handle_meta_io, c, c->socket, IO_READ);
 

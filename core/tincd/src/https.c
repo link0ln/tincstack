@@ -328,7 +328,7 @@ static void set_wbuf_owned(https_session_t *s, char *buf, size_t len, bool budge
 		} else {
 			free(buf);
 			decoy_origin_t at;
-			decoy_origin_of(s->c->socket, true, &at);
+			decoy_origin_of_conn(s->c, true, &at);
 			buf = decoy_respond_503(&at, &len);
 
 			if(decoy_budget_acquire(len)) {
@@ -1094,7 +1094,7 @@ static void server_pump(https_session_t *s) {
 			/* With HttpsDecoyUpstream set the fetch is asynchronous (M5-1): the loop
 			   keeps running; nothing happens on this socket until the callback. */
 			decoy_origin_t at;
-			decoy_origin_of(s->c->socket, true, &at);
+			decoy_origin_of_conn(s->c, true, &at);
 			s->state = HS_SERVER_FETCH_DECOY;
 			set_io(s, 0);
 			s->fetch = decoy_fetch_start(req, s->rlen, &at, decoy_fetched, s);
