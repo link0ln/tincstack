@@ -28,6 +28,54 @@
 #include "subnet.h"
 #include "xalloc.h"
 
+static struct {
+	sockaddr_t sa;
+	time_t ts;
+	bool res;
+} vpn_route_cache[16];
+static size_t vpn_route_cache_cursor = 0;
+
+void address_routes_via_vpn_flush(void) {
+	memset(vpn_route_cache, 0, sizeof(vpn_route_cache));
+	vpn_route_cache_cursor = 0;
+}
+
+static bool local_ip_matches_configured_iface(const sockaddr_t *local) {
+	static const char *const keys[] = {"InterfaceAddress", "WintunAddress"};
+
+	for(size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+		for(config_t *cfg = lookup_config(&config_tree, keys[k]); cfg; cfg = lookup_config_next(&config_tree, cfg)) {
+			if(!cfg->value || !*cfg->value) {
+				continue;
+			}
+
+			char buf[128];
+			snprintf(buf, sizeof(buf), "%s", cfg->value);
+			char *sep = strpbrk(buf, " \t/");
+
+			if(sep) {
+				*sep = '\0';
+			}
+
+			if(local->sa.sa_family == AF_INET) {
+				struct in_addr v4;
+
+				if(inet_pton(AF_INET, buf, &v4) == 1 && v4.s_addr == local->in.sin_addr.s_addr) {
+					return true;
+				}
+			} else if(local->sa.sa_family == AF_INET6) {
+				struct in6_addr v6;
+
+				if(inet_pton(AF_INET6, buf, &v6) == 1 && !memcmp(&v6, &local->in6.sin6_addr, sizeof(v6))) {
+					return true;
+				}
+			}
+		}
+	}
+
+	return false;
+}
+
 static const unsigned int NOT_CACHED = UINT_MAX;
 
 static inline bool sockaddr_is_inet(const sockaddr_t *sa) {
@@ -175,6 +223,10 @@ static bool address_routes_via_vpn_uncached(const sockaddr_t *sa) {
 						}
 					}
 				}
+
+				if(!via_self && local_ip_matches_configured_iface(&local)) {
+					via_self = true;
+				}
 			}
 		}
 
@@ -247,18 +299,11 @@ bool address_routes_via_vpn(const sockaddr_t *sa) {
 		return false;
 	}
 
-	static struct {
-		sockaddr_t sa;
-		time_t ts;
-		bool res;
-	} cache[16];
-	static size_t cache_cursor = 0;
-
 	if(now.tv_sec > 0) {
 		for(size_t i = 0; i < 16; i++) {
-			if(cache[i].ts == now.tv_sec && sockaddr_is_inet(&cache[i].sa) &&
-			                !sockaddrcmp_noport(&cache[i].sa, sa)) {
-				return cache[i].res;
+			if(vpn_route_cache[i].ts == now.tv_sec && sockaddr_is_inet(&vpn_route_cache[i].sa) &&
+			                !sockaddrcmp_noport(&vpn_route_cache[i].sa, sa)) {
+				return vpn_route_cache[i].res;
 			}
 		}
 	}
@@ -266,10 +311,10 @@ bool address_routes_via_vpn(const sockaddr_t *sa) {
 	bool res = address_routes_via_vpn_uncached(sa);
 
 	if(now.tv_sec > 0) {
-		cache[cache_cursor].sa = *sa;
-		cache[cache_cursor].ts = now.tv_sec;
-		cache[cache_cursor].res = res;
-		cache_cursor = (cache_cursor + 1) & 15;
+		vpn_route_cache[vpn_route_cache_cursor].sa = *sa;
+		vpn_route_cache[vpn_route_cache_cursor].ts = now.tv_sec;
+		vpn_route_cache[vpn_route_cache_cursor].res = res;
+		vpn_route_cache_cursor = (vpn_route_cache_cursor + 1) & 15;
 	}
 
 	return res;

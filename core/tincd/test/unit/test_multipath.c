@@ -1,11 +1,14 @@
 #include "unittest.h"
+#include "../../src/address_cache.h"
 #include "../../src/autoif.h"
+#include "../../src/conf.h"
 #include "../../src/xalloc.h"
 #include "../../src/connection.h"
 #include "../../src/edge.h"
 #include "../../src/netutl.h"
 #include "../../src/node.h"
 #include "../../src/multipath.h"
+#include "../../src/route.h"
 #define TINC_TRANSPORT_DAEMON
 #include "../../src/transport.h"
 
@@ -1090,10 +1093,13 @@ static void test_autoif_build_route_cmd_policy_tables(void **state) {
 	char cmd[512];
 
 	assert_true(autoif_build_route_cmd("10.11.0.0/24", "tincstack", cmd, sizeof(cmd)));
-	assert_string_equal("ip route replace 10.11.0.0/24 dev tincstack", cmd);
+	assert_string_equal("ip route replace 10.11.0.0/24 dev tincstack metric 1024", cmd);
 
 	assert_true(autoif_build_route_cmd("192.168.1.0/24 10.11.0.1", "tincstack", cmd, sizeof(cmd)));
-	assert_string_equal("ip route replace 192.168.1.0/24 via 10.11.0.1 dev tincstack", cmd);
+	assert_string_equal("ip route replace 192.168.1.0/24 via 10.11.0.1 dev tincstack metric 1024", cmd);
+
+	assert_true(autoif_build_route_cmd("192.168.1.0/24 via 10.11.0.1 metric 50", "tincstack", cmd, sizeof(cmd)));
+	assert_string_equal("ip route replace 192.168.1.0/24 via 10.11.0.1 dev tincstack metric 50", cmd);
 
 	assert_true(autoif_build_route_cmd("0.0.0.0/0 via 10.11.0.1 table 240 mtu 1280 metric 100", "tincstack", cmd, sizeof(cmd)));
 	assert_string_equal("ip route replace 0.0.0.0/0 via 10.11.0.1 dev tincstack table 240 metric 100 mtu 1280", cmd);
@@ -1120,6 +1126,220 @@ static void test_autoif_build_route_cmd_policy_tables(void **state) {
 	assert_false(autoif_build_route_cmd("unreachable default dev tincstack", "tincstack", cmd, sizeof(cmd)));
 }
 
+static void build_ipv4_l4_pkt(vpn_packet_t *pkt, uint8_t proto,
+                              const uint8_t dst_ip[4], uint16_t src_port, uint16_t dst_port) {
+	memset(pkt, 0, sizeof(*pkt));
+	uint8_t *d = DATA(pkt);
+	/* Pseudo-Ethernet IPv4 header */
+	d[12] = 0x08;
+	d[13] = 0x00;
+	/* IPv4 header (20 bytes) */
+	d[14] = 0x45;
+	d[14 + 3] = 28;
+	d[14 + 8] = 64;
+	d[14 + 9] = proto;
+	d[14 + 12] = 192;
+	d[14 + 13] = 168;
+	d[14 + 14] = 1;
+	d[14 + 15] = 33;
+	memcpy(d + 14 + 16, dst_ip, 4);
+	/* L4 ports */
+	d[34] = (uint8_t)(src_port >> 8);
+	d[35] = (uint8_t)(src_port & 0xff);
+	d[36] = (uint8_t)(dst_port >> 8);
+	d[37] = (uint8_t)(dst_port & 0xff);
+	pkt->len = 14 + 20 + 8;
+}
+
+static void build_ipv6_l4_pkt(vpn_packet_t *pkt, uint8_t proto,
+                              const uint8_t dst_ip[16], uint16_t src_port, uint16_t dst_port) {
+	memset(pkt, 0, sizeof(*pkt));
+	uint8_t *d = DATA(pkt);
+	/* Pseudo-Ethernet IPv6 header */
+	d[12] = 0x86;
+	d[13] = 0xdd;
+	/* IPv6 header (40 bytes) */
+	d[14] = 0x60;
+	d[14 + 5] = 8;
+	d[14 + 6] = proto;
+	d[14 + 7] = 64;
+	memcpy(d + 14 + 24, dst_ip, 16);
+	/* L4 ports */
+	d[54] = (uint8_t)(src_port >> 8);
+	d[55] = (uint8_t)(src_port & 0xff);
+	d[56] = (uint8_t)(dst_port >> 8);
+	d[57] = (uint8_t)(dst_port & 0xff);
+	pkt->len = 14 + 40 + 8;
+}
+
+static void test_route_drop_self_looped_outer_packet(void **state) {
+	(void)state;
+	time_t saved_sec = now.tv_sec;
+	node_t *saved_myself = myself;
+	int saved_listen_sockets = listen_sockets;
+	listen_socket_t saved_sock0 = listen_socket[0];
+
+	now.tv_sec = 20000;
+	exit_nodes();
+	init_connections();
+
+	myself = new_node("self_loop_test");
+	node_add(myself);
+
+	node_t *peer = new_node("router_peer");
+	peer->status.udp_confirmed = true;
+	peer->status.udp_addr_confirmed = true;
+	peer->udp_ping_rtt = 5000;
+	peer->address.in.sin_family = AF_INET;
+	assert_int_equal(1, inet_pton(AF_INET, "192.168.1.1", &peer->address.in.sin_addr));
+	peer->address.in.sin_port = htons(465);
+
+	peer->paths[0].active = true;
+	peer->paths[0].confirmed = true;
+	peer->paths[0].addr = peer->address;
+
+	/* Secondary IPv6 path on the same peer */
+	peer->paths[1].active = true;
+	peer->paths[1].confirmed = true;
+	peer->paths[1].addr.in6.sin6_family = AF_INET6;
+	assert_int_equal(1, inet_pton(AF_INET6, "2001:db8::1", &peer->paths[1].addr.in6.sin6_addr));
+	peer->paths[1].addr.in6.sin6_port = htons(465);
+	node_add(peer);
+
+	memset(&listen_socket[0], 0, sizeof(listen_socket[0]));
+	listen_socket[0].udp.fd = -1;
+	listen_socket[0].local_udp_port = 51820;
+	listen_sockets = 1;
+
+	const uint8_t dst_v4[4] = {192, 168, 1, 1};
+	const uint8_t other_v4[4] = {192, 168, 1, 99};
+	uint8_t dst_v6[16];
+	assert_int_equal(1, inet_pton(AF_INET6, "2001:db8::1", dst_v6));
+
+	vpn_packet_t pkt;
+
+	/* Normal user UDP packet (different src port) must NOT be dropped */
+	build_ipv4_l4_pkt(&pkt, IPPROTO_UDP, dst_v4, 12345, 465);
+	assert_false(route_drop_self_looped_outer_packet(myself, &pkt));
+	assert_true(peer->status.udp_confirmed);
+
+	/* Outer UDP port to a non-peer IP must NOT be dropped */
+	build_ipv4_l4_pkt(&pkt, IPPROTO_UDP, other_v4, 51820, 53);
+	assert_false(route_drop_self_looped_outer_packet(myself, &pkt));
+
+	/* Packets arriving from remote peers (source != myself) are not self-loops */
+	build_ipv4_l4_pkt(&pkt, IPPROTO_UDP, dst_v4, 51820, 465);
+	assert_false(route_drop_self_looped_outer_packet(peer, &pkt));
+
+	/* Self-looped outer IPv4 UDP packet MUST be dropped and suppress direct UDP */
+	build_ipv4_l4_pkt(&pkt, IPPROTO_UDP, dst_v4, 51820, 465);
+	assert_true(route_drop_self_looped_outer_packet(myself, &pkt));
+	assert_false(peer->status.udp_confirmed);
+	assert_false(peer->status.udp_addr_confirmed);
+	assert_int_equal(-1, peer->udp_ping_rtt);
+	assert_false(peer->paths[0].active);
+	assert_true(peer->udp_loop_suppress_until >= now.tv_sec + 60);
+
+	/* Self-looped outer IPv6 UDP packet MUST also be dropped */
+	build_ipv6_l4_pkt(&pkt, IPPROTO_UDP, dst_v6, 51820, 465);
+	assert_true(route_drop_self_looped_outer_packet(myself, &pkt));
+	assert_false(peer->paths[1].active);
+
+	/* Self-looped outer TCP IPv4 & IPv6 packets MUST be dropped */
+	connection_t *c4 = new_connection();
+	c4->name = xstrdup("router_peer");
+	c4->socket = -1;
+	c4->local_tcp_port = 54321;
+	c4->address.in.sin_family = AF_INET;
+	assert_int_equal(1, inet_pton(AF_INET, "192.168.1.1", &c4->address.in.sin_addr));
+	c4->address.in.sin_port = htons(443);
+	connection_add(c4);
+
+	connection_t *c6 = new_connection();
+	c6->name = xstrdup("router_peer6");
+	c6->socket = -1;
+	c6->local_tcp_port = 54323;
+	c6->address.in6.sin6_family = AF_INET6;
+	assert_int_equal(1, inet_pton(AF_INET6, "2001:db8::1", &c6->address.in6.sin6_addr));
+	c6->address.in6.sin6_port = htons(443);
+	connection_add(c6);
+
+	build_ipv4_l4_pkt(&pkt, IPPROTO_TCP, dst_v4, 54321, 443);
+	assert_true(route_drop_self_looped_outer_packet(myself, &pkt));
+
+	/* Different local TCP port to the same IP:port (normal user HTTPS to router) is allowed */
+	build_ipv4_l4_pkt(&pkt, IPPROTO_TCP, dst_v4, 54322, 443);
+	assert_false(route_drop_self_looped_outer_packet(myself, &pkt));
+
+	build_ipv6_l4_pkt(&pkt, IPPROTO_TCP, dst_v6, 54323, 443);
+	assert_true(route_drop_self_looped_outer_packet(myself, &pkt));
+
+	exit_connections();
+	exit_nodes();
+	listen_socket[0] = saved_sock0;
+	listen_sockets = saved_listen_sockets;
+	myself = saved_myself;
+	now.tv_sec = saved_sec;
+}
+
+static void test_multipath_vpn_route_and_loop_suppression(void **state) {
+	(void)state;
+	time_t saved_sec = now.tv_sec;
+	node_t *saved_myself = myself;
+	now.tv_sec = 30000;
+	myself = new_node("self_vpn_loop");
+
+	/* Configure InterfaceAddress=127.0.0.1/8 so connect(127.0.0.1) matches our
+	   configured VPN IP deterministically without root or real TUN devices. */
+	init_configuration(&config_tree);
+	config_t *cfg = new_config();
+	cfg->variable = xstrdup("InterfaceAddress");
+	cfg->value = xstrdup("127.0.0.1/8");
+	config_add(&config_tree, cfg);
+	address_routes_via_vpn_flush();
+
+	node_t *n = new_node("peer_vpn_loop");
+	n->status.udp_confirmed = true;
+
+	sockaddr_t vpn_routed = {0};
+	vpn_routed.in.sin_family = AF_INET;
+	assert_int_equal(1, inet_pton(AF_INET, "127.0.0.1", &vpn_routed.in.sin_addr));
+	vpn_routed.in.sin_port = htons(465);
+
+	/* multipath_record_udp_rx MUST reject an address routing via VPN */
+	assert_true(address_routes_via_vpn(&vpn_routed));
+	multipath_record_udp_rx(n, -1, 0, &vpn_routed, 128);
+	node_path_t *out[2];
+	assert_int_equal(0, multipath_select_udp_paths(n, NULL, out));
+
+	/* Clearing InterfaceAddress lets a normal non-VPN path be recorded, then
+	   activating udp_loop_suppress_until blocks both RX learning and selection. */
+	splay_empty_tree(&config_tree);
+	init_configuration(&config_tree);
+	address_routes_via_vpn_flush();
+
+	sockaddr_t clean_sa = {0};
+	clean_sa.in.sin_family = AF_INET;
+	assert_int_equal(1, inet_pton(AF_INET, "127.0.0.1", &clean_sa.in.sin_addr));
+	clean_sa.in.sin_port = htons(655);
+
+	assert_false(address_routes_via_vpn(&clean_sa));
+	multipath_record_udp_rx(n, -1, 0, &clean_sa, 128);
+	assert_int_equal(1, multipath_select_udp_paths(n, NULL, out));
+
+	n->udp_loop_suppress_until = now.tv_sec + 60;
+	assert_int_equal(0, multipath_select_udp_paths(n, NULL, out));
+	multipath_record_udp_rx(n, -1, 0, &clean_sa, 128);
+	assert_false(n->paths[0].active);
+
+	free_node(n);
+	free_node(myself);
+	myself = saved_myself;
+	splay_empty_tree(&config_tree);
+	address_routes_via_vpn_flush();
+	now.tv_sec = saved_sec;
+}
+
 int main(void) {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_multipath_mode_parse_and_name),
@@ -1134,6 +1354,8 @@ int main(void) {
 		cmocka_unit_test(test_multipath_health_score_and_latency_sensitivity),
 		cmocka_unit_test(test_multipath_auto_pacing_aimd_and_canary),
 		cmocka_unit_test(test_autoif_build_route_cmd_policy_tables),
+		cmocka_unit_test(test_route_drop_self_looped_outer_packet),
+		cmocka_unit_test(test_multipath_vpn_route_and_loop_suppression),
 	};
 	return cmocka_run_group_tests(tests, NULL, NULL);
 }

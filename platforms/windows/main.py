@@ -236,10 +236,23 @@ class PeersTab(QtWidgets.QWidget):
     def _retire_widget(self, w: QtWidgets.QWidget | None) -> None:
         """Keep the Python wrapper alive in _retired_widgets and schedule deferred
         C++ deletion so an active QMenu/QToolButton event never loses `this` on the stack."""
-        if _is_widget_alive(w):
+        if not _is_widget_alive(w):
+            return
+        try:
             w.hide()
-            self._retired_widgets.append(w)
-            QtCore.QTimer.singleShot(0, w.deleteLater)
+        except RuntimeError:
+            return
+        self._retired_widgets.append(w)
+
+        def _deferred_delete(widget=w) -> None:
+            if not _is_widget_alive(widget):
+                return
+            try:
+                widget.deleteLater()
+            except RuntimeError:
+                pass
+
+        QtCore.QTimer.singleShot(0, _deferred_delete)
 
     def _pop_transport_cell(self, peer_name: str) -> None:
         old = self._transport_cells.pop(peer_name, None)

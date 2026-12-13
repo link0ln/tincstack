@@ -196,16 +196,17 @@ class TincVpnService : VpnService() {
       return fail(netName, getString(R.string.error_no_address))
 
     var announced = remembered(netName, interfaceCfg)
+    val localSubnets = activePhysicalIpv4Subnets()
     val deviceFd = try {
       try {
-        buildInterface(netName, AnnouncedRoutes.apply(interfaceCfg, announced))
+        buildInterface(netName, AnnouncedRoutes.apply(interfaceCfg, announced, localSubnets))
       } catch (e: IllegalArgumentException) {
         if (announced.isEmpty()) throw e
         // a remembered route the builder refuses must not lock the network out
         log.warn("Remembered routes {} refused ({}); connecting without them.", announced, e.defaultMessage())
         announced = emptyList()
         remember(netName, announced)
-        buildInterface(netName, interfaceCfg)
+        buildInterface(netName, AnnouncedRoutes.apply(interfaceCfg, emptyList(), localSubnets))
       }
     } catch (e: TincYaml.InvalidConfigurationException) {
       return fail(netName, getString(R.string.error_config_invalid_format, netName, e.defaultMessage()), e)
@@ -220,7 +221,7 @@ class TincVpnService : VpnService() {
     baseCfg = interfaceCfg
     announcedRoutes = announced
     refusedRoutes = null
-    TincVpnService.interfaceCfg = AnnouncedRoutes.apply(interfaceCfg, announced)
+    TincVpnService.interfaceCfg = AnnouncedRoutes.apply(interfaceCfg, announced, localSubnets)
     TincVpnService.stanza = stanza
     tunFd = deviceFd
     synchronized(watcherLock) {
@@ -370,7 +371,7 @@ class TincVpnService : VpnService() {
   private fun replaceInterface(netName: String, run: DaemonRun, routes: List<CidrAddress>) {
     val base = baseCfg
     if (session != run.session || tunFd == null || base == null) return
-    val cfg = AnnouncedRoutes.apply(base, routes)
+    val cfg = AnnouncedRoutes.apply(base, routes, activePhysicalIpv4Subnets())
     synchronized(watcherLock) {
       connectivityChangeReceiver.unregisterWatcher(this)
     }
@@ -909,7 +910,7 @@ class TincVpnService : VpnService() {
               }
             }
             is State.Suspended -> {
-              val cfg = AnnouncedRoutes.apply(newBase, keptAnnounced)
+              val cfg = AnnouncedRoutes.apply(newBase, keptAnnounced, service.activePhysicalIpv4Subnets())
               val fd = service.buildInterface(netName, cfg)
               if (fd != null) {
                 val old = tunFd

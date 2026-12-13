@@ -1468,6 +1468,11 @@ bool node_shares_local_lan(const node_t *n) {
 static void choose_local_address(const node_t *n, const sockaddr_t **sa, size_t *sock);
 
 static void choose_udp_address(const node_t *n, const sockaddr_t **sa, size_t *sock) {
+	if(n->udp_loop_suppress_until > now.tv_sec) {
+		*sa = NULL;
+		return;
+	}
+
 	if(force_node_address) {
 		if(n->address.sa.sa_family == AF_UNSPEC || n->address.sa.sa_family == AF_UNKNOWN ||
 		                address_routes_via_vpn(&n->address) || sockaddr_is_my_nat_wan_ip(&n->address)) {
@@ -2013,6 +2018,7 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 	size_t origlen = len > SPTPS_DATAGRAM_OVERHEAD ? len - SPTPS_DATAGRAM_OVERHEAD : 0;
 	bool is_handshake = (type >= SPTPS_HANDSHAKE);
 	bool via_udp_ok = to->via && to->via != myself &&
+	                  to->via->udp_loop_suppress_until <= now.tv_sec &&
 	                  (type == PKT_PROBE ||
 	                   (!is_handshake && to->via->status.udp_confirmed && to->via->minmtu > 0 &&
 	                    origlen > 0 && origlen <= (size_t)to->via->minmtu));
@@ -2029,9 +2035,10 @@ bool send_sptps_data(node_t *to, node_t *from, int type, const void *data, size_
 	bool direct = from == myself && to == relay;
 	bool relay_supported = (relay->options >> 24) >= 4;
 	bool tcponly = node_tcponly(relay);
-	bool udp_ok = (type == PKT_PROBE) ||
-	              (!is_handshake && relay->status.udp_confirmed && relay->minmtu > 0 &&
-	               (direct || origlen > 0) && origlen <= (size_t)relay->minmtu);
+	bool udp_ok = relay->udp_loop_suppress_until <= now.tv_sec &&
+	              ((type == PKT_PROBE) ||
+	               (!is_handshake && relay->status.udp_confirmed && relay->minmtu > 0 &&
+	                (direct || origlen > 0) && origlen <= (size_t)relay->minmtu));
 
 	/* Send it via TCP if it is a handshake packet, TCPOnly is in use, this is a relay packet that the other node cannot understand, or UDP is unconfirmed / smaller than the packet. */
 

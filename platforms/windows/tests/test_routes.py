@@ -153,3 +153,29 @@ def test_weighted_subnets_parse_cleanly():
     assert routes.is_full_tunnel("0.0.0.0/0#10")
     assert not routes.routable("0.0.0.0/0#10")
 
+
+def test_route_args_accepts_metric_and_validates_range():
+    assert routes.route_args("add", "gnet", "192.168.1.0/24", "10.79.0.7", metric=512) == [
+        "interface", "ipv4", "add", "route", "192.168.1.0/24", "interface=gnet",
+        "nexthop=10.79.0.7", "metric=512", "store=active"]
+    with pytest.raises(ValueError):
+        routes.route_args("add", "gnet", "192.168.1.0/24", metric=-1)
+    with pytest.raises(ValueError):
+        routes.route_args("add", "gnet", "192.168.1.0/24", metric=10000)
+
+
+def test_apply_now_sets_default_route_metric(monkeypatch):
+    calls = []
+
+    def fake_netsh(args, timeout=15.0):
+        calls.append(args)
+        return args[2] == "set", "ok"
+
+    monkeypatch.setattr(routes.os, "name", "nt")
+    monkeypatch.setattr(routes, "_netsh", fake_netsh)
+    ok, _ = routes.apply_now("gnet", "192.168.1.0/24", "10.79.0.7")
+    assert ok
+    assert f"metric={routes.DEFAULT_ROUTE_METRIC}" in calls[0]
+    assert f"metric={routes.DEFAULT_ROUTE_METRIC}" in calls[1]
+
+

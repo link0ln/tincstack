@@ -113,6 +113,7 @@ typedef struct listen_socket_t {
 	sockaddr_t sa;
 	bool bindto;
 	int priority;
+	uint16_t local_udp_port;        /* Bound local UDP port (host byte order) for self-loop guard */
 } listen_socket_t;
 
 #include "conf.h"
@@ -248,6 +249,8 @@ extern void handle_new_front_connection(void *data, int flags);
 extern void handle_new_unix_connection(void *data, int flags);
 extern int setup_listen_socket(const sockaddr_t *sa);
 extern int setup_vpn_in_socket(const sockaddr_t *sa);
+extern uint16_t socket_local_port(int fd);
+extern bool net_is_local_outer_udp_port(uint16_t host_port);
 extern int setup_udp_socket(const sockaddr_t *sa, bool shared);
 extern void rebind_udp_sockets(void);
 extern bool udp_rebind_on_wake;

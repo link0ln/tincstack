@@ -14,6 +14,7 @@
 
 #include "system.h"
 
+#include "address_cache.h"
 #include "autoif.h"
 #include "conf.h"
 #include "device.h"
@@ -173,6 +174,11 @@ static bool token_next(const char **cursor, char *out, size_t outlen) {
 	return true;
 }
 
+/* Default metric for Linux InterfaceRoute entries so an overlapping physical
+   LAN (kernel proto kernel scope link metric 0, NetworkManager eth0=100 /
+   wlan0=600 / wwan0=700) is never overwritten or outranked while attached. */
+#define AUTOIF_DEFAULT_ROUTE_METRIC "1024"
+
 bool autoif_build_route_cmd(const char *spec, const char *ifname, char *buf, size_t buflen) {
 	if(!spec || !*spec || !ifname || !*ifname || !shell_safe(ifname) || !buf || buflen == 0) {
 		return false;
@@ -293,6 +299,13 @@ bool autoif_build_route_cmd(const char *spec, const char *ifname, char *buf, siz
 		return false;
 	}
 
+	if(!rtype[0] && !metric[0] &&
+	                strcmp(prefix, "default") != 0 &&
+	                strcmp(prefix, "0.0.0.0/0") != 0 &&
+	                strcmp(prefix, "::/0") != 0) {
+		snprintf(metric, sizeof(metric), "%s", AUTOIF_DEFAULT_ROUTE_METRIC);
+	}
+
 	size_t off = 0;
 	int w = rtype[0]
 	        ? snprintf(buf + off, buflen - off, "ip route replace %s %s", rtype, prefix)
@@ -374,6 +387,7 @@ bool autoif_ensure_routes(void) {
 		}
 	}
 
+	address_routes_via_vpn_flush();
 	return ok;
 #else
 	return true;

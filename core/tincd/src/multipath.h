@@ -53,6 +53,8 @@ typedef struct multipath_uplink_t {
 	   the OS default route. */
 	int udp_fd_v4;
 	int udp_fd_v6;
+	uint16_t udp_port_v4;
+	uint16_t udp_port_v6;
 	io_t io_v4;
 	io_t io_v6;
 
@@ -72,6 +74,7 @@ typedef struct node_path_t {
 	uint32_t srtt_us;        /* Smoothed RTT in microseconds (0 = unknown) */
 	time_t last_rx;          /* Last time a valid packet arrived on this path */
 	time_t last_tx;          /* Last time we transmitted on this path */
+	time_t last_vpn_check;   /* Last time address_routes_via_vpn() checked this path */
 	uint64_t tx_packets;
 	uint64_t tx_bytes;
 	uint64_t rx_packets;
@@ -102,6 +105,7 @@ int multipath_get_tx_uplink(const struct node_t *n);
 bool multipath_bind_socket(int fd, int af, int uplink_idx);
 int multipath_get_udp_fd(int uplink_idx, int af, int fallback_sock_idx);
 bool multipath_owns_udp_fd(int fd);
+bool multipath_is_local_udp_port(uint16_t host_port);
 bool multipath_uplink_is_healthy(int uplink_idx);
 
 /* Multi-connection pool & make-before-break failover */

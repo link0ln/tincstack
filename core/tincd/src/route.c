@@ -24,6 +24,7 @@
 #include "control_common.h"
 #include "crypto.h"
 #include "diag.h"
+#include "edge.h"
 #include "ethernet.h"
 #include "ipv4.h"
 #include "ipv6.h"
@@ -1003,8 +1004,258 @@ static void fragment_ipv4_packet(node_t *dest, vpn_packet_t *packet, length_t et
 	}
 }
 
+static bool sockaddr_matches_v4_port(const sockaddr_t *sa, const uint8_t dst_ip[4], uint16_t dst_port) {
+	if(!sa || !dst_port) {
+		return false;
+	}
+
+	if(sa->sa.sa_family == AF_INET) {
+		return ntohs(sa->in.sin_port) == dst_port &&
+		       memcmp(&sa->in.sin_addr, dst_ip, 4) == 0;
+	}
+
+	if(sa->sa.sa_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&sa->in6.sin6_addr)) {
+		return ntohs(sa->in6.sin6_port) == dst_port &&
+		       memcmp(&sa->in6.sin6_addr.s6_addr[12], dst_ip, 4) == 0;
+	}
+
+	return false;
+}
+
+static bool sockaddr_matches_v6_port(const sockaddr_t *sa, const uint8_t dst_ip[16], uint16_t dst_port) {
+	if(!sa || !dst_port || sa->sa.sa_family != AF_INET6) {
+		return false;
+	}
+
+	return ntohs(sa->in6.sin6_port) == dst_port &&
+	       memcmp(&sa->in6.sin6_addr, dst_ip, 16) == 0;
+}
+
+static bool node_matches_outer_udp_v4(node_t *n, const uint8_t dst_ip[4], uint16_t dst_port) {
+	if(sockaddr_matches_v4_port(&n->address, dst_ip, dst_port)) {
+		return true;
+	}
+
+	for(int i = 0; i < MAX_NODE_PATHS; i++) {
+		if(n->paths[i].active && sockaddr_matches_v4_port(&n->paths[i].addr, dst_ip, dst_port)) {
+			return true;
+		}
+	}
+
+	for splay_each(edge_t, e, &n->edge_tree) {
+		if(sockaddr_matches_v4_port(&e->address, dst_ip, dst_port) ||
+		                sockaddr_matches_v4_port(&e->local_address, dst_ip, dst_port)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static bool node_matches_outer_udp_v6(node_t *n, const uint8_t dst_ip[16], uint16_t dst_port) {
+	if(sockaddr_matches_v6_port(&n->address, dst_ip, dst_port)) {
+		return true;
+	}
+
+	for(int i = 0; i < MAX_NODE_PATHS; i++) {
+		if(n->paths[i].active && sockaddr_matches_v6_port(&n->paths[i].addr, dst_ip, dst_port)) {
+			return true;
+		}
+	}
+
+	for splay_each(edge_t, e, &n->edge_tree) {
+		if(sockaddr_matches_v6_port(&e->address, dst_ip, dst_port) ||
+		                sockaddr_matches_v6_port(&e->local_address, dst_ip, dst_port)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static void suppress_looped_udp_peer(node_t *n, bool is_v6, const uint8_t *dst_ip, uint16_t dst_port) {
+	n->status.udp_confirmed = false;
+	n->status.udp_addr_confirmed = false;
+	n->udp_ping_rtt = -1;
+	n->udp_loop_suppress_until = now.tv_sec + 60;
+
+	for(int i = 0; i < MAX_NODE_PATHS; i++) {
+		if(!n->paths[i].active) {
+			continue;
+		}
+
+		bool match = is_v6
+		             ? sockaddr_matches_v6_port(&n->paths[i].addr, dst_ip, dst_port)
+		             : sockaddr_matches_v4_port(&n->paths[i].addr, dst_ip, dst_port);
+
+		if(match) {
+			n->paths[i].active = false;
+			n->paths[i].confirmed = false;
+		}
+	}
+
+	if(n->last_loop_warn + 30 <= now.tv_sec) {
+		n->last_loop_warn = now.tv_sec;
+		logger(DEBUG_ALWAYS, LOG_WARNING,
+		       "Dropped self-encapsulated outer UDP packet looping back via VPN toward %s (port %u); suppressing direct UDP for 60s",
+		       n->name ? n->name : "unknown", (unsigned)dst_port);
+	}
+}
+
+bool route_drop_self_looped_outer_packet(node_t *source, const vpn_packet_t *packet) {
+	if(source != myself || !packet || packet->len < ether_size) {
+		return false;
+	}
+
+	const uint8_t *data = DATA(packet);
+	uint16_t ethertype = (uint16_t)(((uint16_t)data[12] << 8) | data[13]);
+
+	if(ethertype == ETH_P_IP) {
+		if(packet->len < ether_size + ip_size) {
+			return false;
+		}
+
+		const uint8_t *iph = data + ether_size;
+
+		if((iph[0] >> 4) != 4) {
+			return false;
+		}
+
+		size_t ihl = (size_t)(iph[0] & 0x0f) * 4;
+		uint16_t frag_off = (uint16_t)(((uint16_t)(iph[6] & 0x1f) << 8) | iph[7]);
+
+		if(ihl < ip_size || frag_off != 0 || packet->len < ether_size + ihl + 4) {
+			return false;
+		}
+
+		uint8_t proto = iph[9];
+		const uint8_t *dst_ip = iph + 16;
+		const uint8_t *l4 = iph + ihl;
+		uint16_t src_port = (uint16_t)(((uint16_t)l4[0] << 8) | l4[1]);
+		uint16_t dst_port = (uint16_t)(((uint16_t)l4[2] << 8) | l4[3]);
+
+		if(!src_port || !dst_port) {
+			return false;
+		}
+
+		if(proto == IPPROTO_UDP && net_is_local_outer_udp_port(src_port)) {
+			for splay_each(node_t, n, &node_tree) {
+				if(n == myself) {
+					continue;
+				}
+
+				if(node_matches_outer_udp_v4(n, dst_ip, dst_port)) {
+					suppress_looped_udp_peer(n, false, dst_ip, dst_port);
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		if(proto == IPPROTO_TCP) {
+			static time_t last_tcp_loop_warn = 0;
+
+			for list_each(connection_t, c, &connection_list) {
+				if((c->socket < 0 && !c->local_tcp_port) || !sockaddr_matches_v4_port(&c->address, dst_ip, dst_port)) {
+					continue;
+				}
+
+				uint16_t lport = c->local_tcp_port ? c->local_tcp_port : socket_local_port(c->socket);
+
+				if(lport && !c->local_tcp_port) {
+					c->local_tcp_port = lport;
+				}
+
+				if(lport == src_port) {
+					if(last_tcp_loop_warn + 30 <= now.tv_sec) {
+						last_tcp_loop_warn = now.tv_sec;
+						logger(DEBUG_ALWAYS, LOG_WARNING,
+						       "Dropped self-encapsulated outer TCP packet looping back via VPN toward %s (port %u)",
+						       c->name ? c->name : "unknown", (unsigned)dst_port);
+					}
+
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	if(ethertype == ETH_P_IPV6) {
+		if(packet->len < ether_size + ip6_size + 4) {
+			return false;
+		}
+
+		const uint8_t *ip6 = data + ether_size;
+
+		if((ip6[0] >> 4) != 6) {
+			return false;
+		}
+
+		uint8_t proto = ip6[6];
+		const uint8_t *dst_ip = ip6 + 24;
+		const uint8_t *l4 = ip6 + ip6_size;
+		uint16_t src_port = (uint16_t)(((uint16_t)l4[0] << 8) | l4[1]);
+		uint16_t dst_port = (uint16_t)(((uint16_t)l4[2] << 8) | l4[3]);
+
+		if(!src_port || !dst_port) {
+			return false;
+		}
+
+		if(proto == IPPROTO_UDP && net_is_local_outer_udp_port(src_port)) {
+			for splay_each(node_t, n, &node_tree) {
+				if(n == myself) {
+					continue;
+				}
+
+				if(node_matches_outer_udp_v6(n, dst_ip, dst_port)) {
+					suppress_looped_udp_peer(n, true, dst_ip, dst_port);
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		if(proto == IPPROTO_TCP) {
+			static time_t last_tcp6_loop_warn = 0;
+
+			for list_each(connection_t, c, &connection_list) {
+				if((c->socket < 0 && !c->local_tcp_port) || !sockaddr_matches_v6_port(&c->address, dst_ip, dst_port)) {
+					continue;
+				}
+
+				uint16_t lport = c->local_tcp_port ? c->local_tcp_port : socket_local_port(c->socket);
+
+				if(lport && !c->local_tcp_port) {
+					c->local_tcp_port = lport;
+				}
+
+				if(lport == src_port) {
+					if(last_tcp6_loop_warn + 30 <= now.tv_sec) {
+						last_tcp6_loop_warn = now.tv_sec;
+						logger(DEBUG_ALWAYS, LOG_WARNING,
+						       "Dropped self-encapsulated outer TCP/IPv6 packet looping back via VPN toward %s (port %u)",
+						       c->name ? c->name : "unknown", (unsigned)dst_port);
+					}
+
+					return true;
+				}
+			}
+		}
+	}
+
+	return false;
+}
+
 static void route_ipv4(node_t *source, vpn_packet_t *packet) {
 	if(!checklength(source, packet, ether_size + ip_size)) {
+		return;
+	}
+
+	if(source == myself && route_drop_self_looped_outer_packet(source, packet)) {
 		return;
 	}
 
@@ -1108,6 +1359,10 @@ static void route_neighborsol(node_t *source, vpn_packet_t *packet);
 
 static void route_ipv6(node_t *source, vpn_packet_t *packet) {
 	if(!checklength(source, packet, ether_size + ip6_size)) {
+		return;
+	}
+
+	if(source == myself && route_drop_self_looped_outer_packet(source, packet)) {
 		return;
 	}
 

@@ -114,6 +114,7 @@ typedef struct connection_t {
 	int protocol_minor;             /* used protocol */
 
 	int socket;                     /* socket used for this connection */
+	uint16_t local_tcp_port;        /* local bound TCP port (host byte order) for self-loop guard */
 	uint32_t options;               /* options for this connection */
 	connection_status_t status;     /* status info */
 	int estimated_weight;           /* estimation for the weight of the edge for this connection */

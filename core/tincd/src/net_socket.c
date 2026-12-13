@@ -29,6 +29,7 @@
 #include "decoy.h"
 #include "list.h"
 #include "logger.h"
+#include "multipath.h"
 #include "names.h"
 #include "net.h"
 #include "netutl.h"
@@ -67,6 +68,53 @@ list_t outgoing_list = {
 	.count = 0,
 	.delete = (list_action_t)free_outgoing,
 };
+
+uint16_t socket_local_port(int fd) {
+	if(fd < 0) {
+		return 0;
+	}
+
+	sockaddr_t bound;
+	memset(&bound, 0, sizeof(bound));
+	socklen_t len = sizeof(bound);
+
+	if(getsockname(fd, &bound.sa, &len) != 0) {
+		return 0;
+	}
+
+	if(bound.sa.sa_family == AF_INET) {
+		return ntohs(bound.in.sin_port);
+	}
+
+	if(bound.sa.sa_family == AF_INET6) {
+		return ntohs(bound.in6.sin6_port);
+	}
+
+	return 0;
+}
+
+bool net_is_local_outer_udp_port(uint16_t host_port) {
+	if(!host_port) {
+		return false;
+	}
+
+	for(int i = 0; i < listen_sockets; i++) {
+		if(listen_socket[i].local_udp_port == host_port) {
+			return true;
+		}
+
+		if(!listen_socket[i].local_udp_port && listen_socket[i].udp.fd >= 0) {
+			uint16_t port = socket_local_port(listen_socket[i].udp.fd);
+			listen_socket[i].local_udp_port = port;
+
+			if(port == host_port) {
+				return true;
+			}
+		}
+	}
+
+	return multipath_is_local_udp_port(host_port);
+}
 
 /* Setup sockets */
 
@@ -492,10 +540,12 @@ void rebind_udp_sockets(void) {
 		}
 
 		if(udp_fd < 0) {
+			sock->local_udp_port = 0;
 			logger(DEBUG_ALWAYS, LOG_ERR, "Could not rebind UDP socket %d to a fresh port", i);
 			continue;
 		}
 
+		sock->local_udp_port = 0;
 		sockaddr_t bound_sa;
 		memset(&bound_sa, 0, sizeof(bound_sa));
 		socklen_t bound_len = sizeof(bound_sa);
@@ -516,6 +566,8 @@ void rebind_udp_sockets(void) {
 					sock->sa.in6.sin6_port = bound_sa.in6.sin6_port;
 				}
 			}
+
+			sock->local_udp_port = bound_port;
 
 			if(bound_port != 0 && shared_port == 0) {
 				shared_port = bound_port;
@@ -827,6 +879,7 @@ bool transport_plain_dial(connection_t *c) {
 
 	/* Now that there is a working socket, register this connection. */
 
+	c->local_tcp_port = socket_local_port(c->socket);
 	c->status.connecting = true;
 	c->status.we_dialled = true;
 

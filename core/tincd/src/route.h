@@ -55,5 +55,6 @@ extern bool pcap;
 extern mac_t mymac;
 
 extern void route(struct node_t *source, struct vpn_packet_t *packet);
+extern bool route_drop_self_looped_outer_packet(struct node_t *source, const struct vpn_packet_t *packet);
 
 #endif

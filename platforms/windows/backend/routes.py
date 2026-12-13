@@ -26,6 +26,7 @@ import os
 import subprocess
 
 OPTION = "InterfaceRoute"
+DEFAULT_ROUTE_METRIC = 512
 
 # The default route is not an InterfaceRoute. Sending everything through the
 # tunnel also sends the tunnel's own packets through it unless every peer
@@ -215,7 +216,8 @@ def _netsh(args: list[str], timeout: float = 15.0) -> tuple[bool, str]:
     return p.returncode == 0, msg
 
 
-def route_args(verb: str, alias: str, subnet: str, via: str = "") -> list[str]:
+def route_args(verb: str, alias: str, subnet: str, via: str = "",
+               metric: int | None = None) -> list[str]:
     """`netsh interface ipvX <verb> route ...` arguments. ValueError if
     `subnet` is not a subnet or `via` (the next hop) is not an address of the
     same family: it reaches netsh as a value, not through a shell, but a bad
@@ -233,17 +235,24 @@ def route_args(verb: str, alias: str, subnet: str, via: str = "") -> list[str]:
         if hop.version != net.version:
             raise ValueError(f"next hop {hop} is not an IPv{net.version} address")
         args.append(f"nexthop={hop}")
+    if metric is not None:
+        m = int(metric)
+        if m < 0 or m > 9999:
+            raise ValueError(f"metric {metric!r} out of range 0..9999")
+        args.append(f"metric={m}")
     return args + ["store=active"]
 
 
 def apply_now(alias: str, subnet: str, via: str = "") -> tuple[bool, str]:
     """Install the route on the live adapter so the tick takes effect without a
-    restart. `store=active` on purpose: the config is what survives a reboot."""
+    restart. `store=active` on purpose: the config is what survives a reboot.
+    Uses DEFAULT_ROUTE_METRIC (512) matching wintun_device.c so same-prefix
+    physical LAN routes keep priority while the host is on that LAN."""
     if os.name != "nt":
         return False, "live routes are only applied on Windows"
     try:
-        add = route_args("add", alias, subnet, via)
-        update = route_args("set", alias, subnet, via)
+        add = route_args("add", alias, subnet, via, metric=DEFAULT_ROUTE_METRIC)
+        update = route_args("set", alias, subnet, via, metric=DEFAULT_ROUTE_METRIC)
     except ValueError as e:
         return False, str(e)
     ok, msg = _netsh(add)

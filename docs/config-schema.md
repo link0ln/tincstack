@@ -729,13 +729,25 @@ Where it is installed:
 
 | platform | what installs it |
 |---|---|
-| Linux | the built-in tinc-up, `ip route replace <prefix> [via <gw>] dev $INTERFACE` (`autoif.c`) — only when there is no `scripts.tinc-up`, which takes over completely |
-| Windows | the Wintun backend, `CreateIpForwardEntry2` on the adapter's LUID (`windows/wintun_device.c`) |
-| Android | the tun builder takes the prefix; a tun fd has no next hop, so the gateway is ignored. Announced subnets are added on their own (next section) |
+| Linux | the built-in tinc-up, `ip route replace <prefix> [via <gw>] dev $INTERFACE metric 1024` (`autoif.c`, unless an explicit `metric <N>` is given) — only when there is no `scripts.tinc-up`, which takes over completely |
+| Windows | the Wintun backend, `CreateIpForwardEntry2` on the adapter's LUID (`windows/wintun_device.c`, adapter metric `50`, default route metric `512` unless `metric <N>` is given) |
+| Android | the tun builder takes the prefix; a tun fd has no next hop, so the gateway is ignored. Announced subnets are added on their own (next section); when `BypassLan` is enabled, active physical LAN subnets are subtracted from static and remembered routes too |
 
 On both Linux and Windows the route is attached to the tunnel interface, so it
 disappears with the interface when tinc stops: a route into a peer's LAN never
 outlives the tunnel that was the only way to reach it.
+
+Default route metrics (`1024` on Linux, `50 + 512 = 562` on Windows) ensure that
+when a roaming laptop or workstation is directly attached to the same LAN subnet
+that a peer announces (for example, `192.168.1.0/24` on home Wi-Fi), the local
+physical interface keeps priority and the tunnel route seamlessly takes over as
+soon as the host leaves that LAN. On Windows, narrower `InterfaceRoute` entries
+that would hijack an active wider physical LAN's local IP or default gateway are
+skipped automatically unless an explicit `metric` is configured. As a final
+defense-in-depth layer in the C core, `tincd` rejects VPN-routed UDP addresses
+in both primary and multipath tables and drops any self-encapsulated outer
+UDP/TCP packet looping back through the TUN/Wintun device before fragmentation
+can amplify it.
 
 ### The Windows GUI writes these for you
 

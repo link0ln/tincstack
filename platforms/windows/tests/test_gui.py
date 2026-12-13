@@ -973,6 +973,26 @@ def test_peers_table_renders_multiple_peers_and_multipath_recycle_menu(qapp, tmp
         QtWidgets.QApplication.processEvents()
 
 
+def test_retire_widget_ignores_already_deleted_cpp_widget(app):
+    """_retire_widget must not raise RuntimeError when Qt destroys a table cell
+    widget in C++ before QTimer.singleShot(0, ...) fires."""
+    import shiboken6
+
+    tab = tincmgr.PeersTab()
+    try:
+        cell = QtWidgets.QWidget()
+        tab._retire_widget(cell)
+        shiboken6.delete(cell)
+        # Processing the queued singleShot(0) callback must not crash or warn.
+        QtWidgets.QApplication.processEvents()
+        # Calling _retire_widget again on an already-deleted wrapper is also a no-op.
+        tab._retire_widget(cell)
+    finally:
+        tab.deleteLater()
+        QtWidgets.QApplication.processEvents()
+
+
+
 
 
 

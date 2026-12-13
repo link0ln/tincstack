@@ -194,4 +194,31 @@ class AnnouncedRoutesTest {
     assertFalse(colliding.contains(cidr("192.168.1.0/24")))
     assertTrue(AnnouncedRoutes.isFullTunnelV4(colliding))
   }
+
+  @Test
+  fun applyExcludesOverlappingPhysicalLanFromStaticAndRememberedRoutesWhenBypassLanEnabled() {
+    val withStaticLan = pool.copy(
+      bypassLan = true,
+      routes = listOf(cidr("10.8.179.0/24"), cidr("192.168.1.0/24")),
+    )
+    val remembered = listOf(cidr("192.168.1.0/24"), cidr("172.20.0.0/24"))
+
+    val filtered = AnnouncedRoutes.apply(
+      withStaticLan,
+      remembered,
+      localSubnets = listOf(cidr("192.168.1.0/24")),
+    )
+    // Own VPN pool and non-overlapping remote LAN remain; colliding static + remembered LAN is stripped.
+    assertTrue(filtered.routes.contains(cidr("10.8.179.0/24")))
+    assertTrue(filtered.routes.contains(cidr("172.20.0.0/24")))
+    assertFalse(filtered.routes.contains(cidr("192.168.1.0/24")))
+
+    // With bypassLan = false, explicit static/remembered LAN routes stay intact.
+    val noBypass = AnnouncedRoutes.apply(
+      withStaticLan.copy(bypassLan = false),
+      remembered,
+      localSubnets = listOf(cidr("192.168.1.0/24")),
+    )
+    assertTrue(noBypass.routes.contains(cidr("192.168.1.0/24")))
+  }
 }

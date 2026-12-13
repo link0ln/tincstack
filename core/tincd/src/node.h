@@ -139,6 +139,8 @@ typedef struct node_t {
 	time_t dseal_logged;                    /* rate limit for the "no direct UDP to it" log line */
 	time_t carrier_beacon_sent;             /* last send_carrier_beacon() to it (net_packet.c) */
 	time_t last_vpn_route_check;            /* last address_routes_via_vpn() check while udp_confirmed */
+	time_t udp_loop_suppress_until;         /* suppress direct UDP to this peer after tunnel self-loop */
+	time_t last_loop_warn;                  /* rate-limit timestamp for tunnel self-loop warnings */
 	struct timeval punch_go;                /* coordinated hole punch: start of the current round (net_packet.c) */
 	time_t punch_req_sent;                  /* last PUNCH_REQ asking for a round */
 	time_t punch_backoff_until;             /* no probes to it before this, after a failed round */

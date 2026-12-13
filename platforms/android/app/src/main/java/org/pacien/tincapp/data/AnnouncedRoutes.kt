@@ -287,9 +287,37 @@ object AnnouncedRoutes {
     return b[0] == 0xff.toByte()
   }
 
-  /** [base] plus the announced routes, and [FULL_TUNNEL_DNS] when they bring the default route and [base] names no resolver. */
-  fun apply(base: VpnInterfaceConfiguration, announced: List<CidrAddress>): VpnInterfaceConfiguration {
-    val routes = base.routes + announced.filter { a -> base.routes.none { it == a } }
+  /**
+   * [base] plus the announced routes, and [FULL_TUNNEL_DNS] when they bring the default route and
+   * [base] names no resolver. When [base.bypassLan] is enabled and [localSubnets] are supplied,
+   * active physical LAN subnets are subtracted from static `InterfaceRoute` entries and remembered
+   * announced routes too (preserving the node's own VPN pool route), preventing tunnel self-loops
+   * when roaming back onto a LAN that a peer announces.
+   */
+  fun apply(
+    base: VpnInterfaceConfiguration,
+    announced: List<CidrAddress>,
+    localSubnets: List<CidrAddress> = emptyList(),
+  ): VpnInterfaceConfiguration {
+    val localV4 = if (base.bypassLan) localSubnets.mapNotNull(::normalise).filter { !isV6(it) } else emptyList()
+    val ownV4 = base.addresses.filter { !isV6(it) }.mapNotNull { normalise(CidrAddress(it.address, 32)) }
+
+    fun filterLocalOverlap(list: List<CidrAddress>): List<CidrAddress> {
+      if (localV4.isEmpty()) return list
+      return list.flatMap { r ->
+        val norm = normalise(r) ?: return@flatMap listOf(r)
+        when {
+          isV6(norm) -> listOf(r)
+          isDefaultRoute(norm) -> excludeCidrs(norm, LAN_BYPASS_V4 + localV4)
+          ownV4.any { covers(norm, it) } -> listOf(r)
+          else -> excludeCidrs(norm, localV4)
+        }
+      }
+    }
+
+    val baseRoutes = filterLocalOverlap(base.routes)
+    val extraRoutes = filterLocalOverlap(announced)
+    val routes = baseRoutes + extraRoutes.filter { a -> baseRoutes.none { it == a } }
     val fullTunnel = isFullTunnelV4(routes)
     return base.copy(
       routes = routes,

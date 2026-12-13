@@ -599,6 +599,8 @@ static void close_uplink_sockets(multipath_uplink_t *u) {
 		u->udp_fd_v4 = -1;
 	}
 
+	u->udp_port_v4 = 0;
+
 	if(u->udp_fd_v6 >= 0) {
 		if(u->io_v6.cb) {
 			io_del(&u->io_v6);
@@ -607,6 +609,8 @@ static void close_uplink_sockets(multipath_uplink_t *u) {
 		closesocket(u->udp_fd_v6);
 		u->udp_fd_v6 = -1;
 	}
+
+	u->udp_port_v6 = 0;
 }
 
 static void set_uplink_udp_buffer(int fd, int optname, int size) {
@@ -743,6 +747,7 @@ static void ensure_uplink_sockets(int idx) {
 		u->udp_fd_v4 = open_uplink_udp_socket(idx, AF_INET);
 
 		if(u->udp_fd_v4 >= 0) {
+			u->udp_port_v4 = socket_local_port(u->udp_fd_v4);
 			io_add(&u->io_v4, handle_uplink_udp_v4, (void *)(intptr_t)idx, u->udp_fd_v4, IO_READ);
 		}
 	}
@@ -751,6 +756,7 @@ static void ensure_uplink_sockets(int idx) {
 		u->udp_fd_v6 = open_uplink_udp_socket(idx, AF_INET6);
 
 		if(u->udp_fd_v6 >= 0) {
+			u->udp_port_v6 = socket_local_port(u->udp_fd_v6);
 			io_add(&u->io_v6, handle_uplink_udp_v6, (void *)(intptr_t)idx, u->udp_fd_v6, IO_READ);
 		}
 	}
@@ -867,6 +873,7 @@ int multipath_get_udp_fd(int uplink_idx, int af, int fallback_sock_idx) {
 				multipath_uplinks[uplink_idx].udp_fd_v6 = open_uplink_udp_socket(uplink_idx, AF_INET6);
 
 				if(multipath_uplinks[uplink_idx].udp_fd_v6 >= 0) {
+					multipath_uplinks[uplink_idx].udp_port_v6 = socket_local_port(multipath_uplinks[uplink_idx].udp_fd_v6);
 					io_add(&multipath_uplinks[uplink_idx].io_v6, handle_uplink_udp_v6,
 					       (void *)(intptr_t)uplink_idx, multipath_uplinks[uplink_idx].udp_fd_v6, IO_READ);
 				}
@@ -2332,6 +2339,46 @@ void multipath_peer_promoted_solo(connection_t *c) {
 	} while(found_stale);
 }
 
+bool multipath_is_local_udp_port(uint16_t host_port) {
+	if(!host_port) {
+		return false;
+	}
+
+	for(int i = 0; i < MAX_UPLINKS; i++) {
+		multipath_uplink_t *u = &multipath_uplinks[i];
+
+		if(!u->in_use) {
+			continue;
+		}
+
+		if(u->udp_port_v4 == host_port) {
+			return true;
+		}
+
+		if(!u->udp_port_v4 && u->udp_fd_v4 >= 0) {
+			u->udp_port_v4 = socket_local_port(u->udp_fd_v4);
+
+			if(u->udp_port_v4 == host_port) {
+				return true;
+			}
+		}
+
+		if(u->udp_port_v6 == host_port) {
+			return true;
+		}
+
+		if(!u->udp_port_v6 && u->udp_fd_v6 >= 0) {
+			u->udp_port_v6 = socket_local_port(u->udp_fd_v6);
+
+			if(u->udp_port_v6 == host_port) {
+				return true;
+			}
+		}
+	}
+
+	return false;
+}
+
 /* ---- Per-Node UDP Path Tracking & Probing -------------------------------- */
 
 void multipath_record_udp_rx(node_t *n, int uplink_idx, int sock_idx,
@@ -2343,6 +2390,19 @@ void multipath_record_udp_rx(node_t *n, int uplink_idx, int sock_idx,
 
 	sockaddr_t clean = *addr;
 	sockaddrunmap(&clean);
+
+	if(n->udp_loop_suppress_until > now.tv_sec || address_routes_via_vpn(&clean)) {
+		for(int i = 0; i < MAX_NODE_PATHS; i++) {
+			node_path_t *p = &n->paths[i];
+
+			if(p->active && !sockaddrcmp(&p->addr, &clean)) {
+				p->active = false;
+				p->confirmed = false;
+			}
+		}
+
+		return;
+	}
 
 	int match_idx = -1;
 	int free_idx = -1;
@@ -2411,7 +2471,8 @@ void multipath_update_udp_rtt(node_t *n, const sockaddr_t *addr, uint32_t rtt_us
 
 void multipath_probe_node_paths(node_t *n, const void *probe_payload, size_t payload_len) {
 	if(!n || n->status.no_direct || n->remote_no_direct || !probe_payload || !payload_len ||
-	                !n->status.sptps || !n->sptps.outstate || multipath_mode == MULTIPATH_OFF) {
+	                !n->status.sptps || !n->sptps.outstate || multipath_mode == MULTIPATH_OFF ||
+	                n->udp_loop_suppress_until > now.tv_sec) {
 		return;
 	}
 
@@ -2422,7 +2483,8 @@ void multipath_probe_node_paths(node_t *n, const void *probe_payload, size_t pay
 	int dst_uplinks[MAX_NODE_PATHS + 1];
 	int ndsts = 0;
 
-	if(n->address.sa.sa_family == AF_INET || n->address.sa.sa_family == AF_INET6) {
+	if((n->address.sa.sa_family == AF_INET || n->address.sa.sa_family == AF_INET6) &&
+	                !address_routes_via_vpn(&n->address)) {
 		dsts[ndsts] = &n->address;
 		dst_socks[ndsts] = n->sock;
 		dst_uplinks[ndsts] = -1;
@@ -2430,9 +2492,15 @@ void multipath_probe_node_paths(node_t *n, const void *probe_payload, size_t pay
 	}
 
 	for(int i = 0; i < MAX_NODE_PATHS && ndsts < MAX_NODE_PATHS + 1; i++) {
-		const node_path_t *p = &n->paths[i];
+		node_path_t *p = &n->paths[i];
 
 		if(!p->active || (p->addr.sa.sa_family != AF_INET && p->addr.sa.sa_family != AF_INET6)) {
+			continue;
+		}
+
+		if(address_routes_via_vpn(&p->addr)) {
+			p->active = false;
+			p->confirmed = false;
 			continue;
 		}
 
@@ -3015,6 +3083,16 @@ static bool udp_path_is_usable(const node_path_t *p, bool allow_backup) {
 		}
 	}
 
+	if(p->last_vpn_check != now.tv_sec) {
+		((node_path_t *)p)->last_vpn_check = now.tv_sec;
+
+		if(address_routes_via_vpn(&p->addr)) {
+			((node_path_t *)p)->confirmed = false;
+			((node_path_t *)p)->active = false;
+			return false;
+		}
+	}
+
 	return true;
 }
 
@@ -3022,7 +3100,8 @@ int multipath_select_udp_paths(node_t *n, const vpn_packet_t *pkt, node_path_t *
 	out[0] = NULL;
 	out[1] = NULL;
 
-	if(!n || n->status.no_direct || multipath_mode == MULTIPATH_OFF) {
+	if(!n || n->status.no_direct || multipath_mode == MULTIPATH_OFF ||
+	                n->udp_loop_suppress_until > now.tv_sec) {
 		return 0;
 	}
 

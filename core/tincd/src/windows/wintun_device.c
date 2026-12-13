@@ -30,6 +30,7 @@
 #include <iphlpapi.h>
 #include <netioapi.h>
 
+#include "../address_cache.h"
 #include "../autoif.h"
 #include "../conf.h"
 #include "../device.h"
@@ -265,8 +266,13 @@ static void configure_ip(void) {
 	free(spec);
 }
 
+#define WINTUN_INTERFACE_METRIC 50
+#define WINTUN_ROUTE_DEFAULT_METRIC 512
+
 /* Clamp the Wintun adapter's IPv4 MTU (Wintun defaults to 65535, which causes
-   Windows to advertise a giant TCP MSS and send oversized UDP datagrams). */
+   Windows to advertise a giant TCP MSS and send oversized UDP datagrams) and
+   give the tunnel adapter a deterministic interface metric above typical
+   physical NICs so overlapping local LAN routes stay on Ethernet/Wi-Fi. */
 static void configure_mtu(void) {
 	int mtu = 1400;
 	if(get_config_int(lookup_config(&config_tree, "WintunMTU"), &mtu) ||
@@ -288,11 +294,13 @@ static void configure_mtu(void) {
 	if(r == NO_ERROR) {
 		iprow.SitePrefixLength = 0;
 		iprow.NlMtu = (ULONG)mtu;
+		iprow.UseAutomaticMetric = FALSE;
+		iprow.Metric = WINTUN_INTERFACE_METRIC;
 		r = SetIpInterfaceEntry(&iprow);
 		if(r == NO_ERROR) {
-			logger(DEBUG_ALWAYS, LOG_INFO, "Adapter IPv4 MTU set to %d", mtu);
+			logger(DEBUG_ALWAYS, LOG_INFO, "Adapter IPv4 MTU set to %d, metric %d", mtu, WINTUN_INTERFACE_METRIC);
 		} else {
-			logger(DEBUG_ALWAYS, LOG_WARNING, "Could not set adapter IPv4 MTU to %d: error %lu", mtu, (unsigned long)r);
+			logger(DEBUG_ALWAYS, LOG_WARNING, "Could not set adapter IPv4 MTU/metric: error %lu", (unsigned long)r);
 		}
 	}
 
@@ -305,45 +313,155 @@ static void configure_mtu(void) {
 		ULONG mtu6 = (ULONG)(mtu >= 1280 ? mtu : 1280);
 		iprow.SitePrefixLength = 0;
 		iprow.NlMtu = mtu6;
+		iprow.UseAutomaticMetric = FALSE;
+		iprow.Metric = WINTUN_INTERFACE_METRIC;
 		r = SetIpInterfaceEntry(&iprow);
 		if(r == NO_ERROR) {
-			logger(DEBUG_ALWAYS, LOG_INFO, "Adapter IPv6 MTU set to %lu", (unsigned long)mtu6);
+			logger(DEBUG_ALWAYS, LOG_INFO, "Adapter IPv6 MTU set to %lu, metric %d", (unsigned long)mtu6, WINTUN_INTERFACE_METRIC);
 		}
 	}
 }
 
-/* Install the `InterfaceRoute` entries on the adapter. Same option, same
-   syntax and the same meaning as the Linux built-in tinc-up (autoif.c):
-   "<prefix>" or "<prefix> via <nexthop>". This is what turns a subnet another
-   node announces -- a peer's LAN, say -- into a route the operating system
-   will actually use; tinc itself already knows how to forward it, it is
-   Windows that has no reason to send the packets to the tunnel.
+static bool wintun_route_hijacks_wider_physical_lan_v4(const NET_LUID *tun_luid, uint32_t route_net_host, int route_prefix) {
+	if(!tun_luid || route_prefix <= 0 || route_prefix > 32) {
+		return false;
+	}
 
-   The routes are attached to the adapter's LUID, so Windows tears them down
-   together with the adapter when tinc stops: a route into a peer's LAN never
-   outlives the tunnel that was the only way to reach it. That also makes this
-   idempotent across restarts -- there is nothing to clean up by hand. */
-static void add_route(const NET_LUID *luid, const char *spec) {
-	char buf[128];
-	snprintf(buf, sizeof(buf), "%s", spec);
+	uint32_t route_mask = (route_prefix == 32) ? 0xFFFFFFFFu : (~0u << (32 - route_prefix));
+	uint32_t route_net = route_net_host & route_mask;
 
-	/* "<prefix> <nexthop>" as `tinc join' writes it from an invitation's Route
-	   line, or "<prefix> via <nexthop>" as anyone who knows `ip route' types;
-	   autoif.c accepts both and so does this. The nexthop is optional, and
-	   without it the route is on-link, which is what a tun adapter wants. */
-	char *nexthop = strchr(buf, ' ');
+	PMIB_UNICASTIPADDRESS_TABLE addr_table = NULL;
+	if(GetUnicastIpAddressTable(AF_INET, &addr_table) != NO_ERROR || !addr_table) {
+		return false;
+	}
 
-	if(nexthop) {
-		*nexthop++ = 0;
-		nexthop += strspn(nexthop, " ");
+	PMIB_IPFORWARD_TABLE2 fwd_table = NULL;
+	if(GetIpForwardTable2(AF_INET, &fwd_table) != NO_ERROR) {
+		fwd_table = NULL;
+	}
 
-		if(!strncmp(nexthop, "via ", 4)) {
-			nexthop += 4;
-			nexthop += strspn(nexthop, " ");
+	bool hijacks = false;
+
+	for(ULONG i = 0; i < addr_table->NumEntries && !hijacks; i++) {
+		const MIB_UNICASTIPADDRESS_ROW *a = &addr_table->Table[i];
+
+		if(a->InterfaceLuid.Value == tun_luid->Value || a->Address.si_family != AF_INET) {
+			continue;
+		}
+
+		if(a->OnLinkPrefixLength == 0 || a->OnLinkPrefixLength > 32) {
+			continue;
+		}
+
+		uint32_t ip = ntohl(a->Address.Ipv4.sin_addr.s_addr);
+
+		/* Skip loopback (127.0.0.0/8) and link-local (169.254.0.0/16). */
+		if((ip >> 24) == 127 || (ip >> 16) == ((169u << 8) | 254u)) {
+			continue;
+		}
+
+		/* Only a strictly narrower InterfaceRoute can outrank a wider physical
+		   LAN by longest-prefix match despite our higher default route metric. */
+		if((int)a->OnLinkPrefixLength >= route_prefix) {
+			continue;
+		}
+
+		if((ip & route_mask) == route_net) {
+			hijacks = true;
+			break;
+		}
+
+		if(fwd_table) {
+			for(ULONG j = 0; j < fwd_table->NumEntries; j++) {
+				const MIB_IPFORWARD_ROW2 *f = &fwd_table->Table[j];
+
+				if(f->InterfaceLuid.Value != a->InterfaceLuid.Value ||
+				                f->DestinationPrefix.Prefix.si_family != AF_INET ||
+				                f->DestinationPrefix.PrefixLength != 0 ||
+				                f->NextHop.si_family != AF_INET) {
+					continue;
+				}
+
+				uint32_t gw = ntohl(f->NextHop.Ipv4.sin_addr.s_addr);
+
+				if(gw != 0 && (gw & route_mask) == route_net) {
+					hijacks = true;
+					break;
+				}
+			}
 		}
 	}
 
-	char *slash = strchr(buf, '/');
+	if(fwd_table) {
+		FreeMibTable(fwd_table);
+	}
+
+	FreeMibTable(addr_table);
+	return hijacks;
+}
+
+/* Install the `InterfaceRoute` entries on the adapter. Same option, same
+   syntax and the same meaning as the Linux built-in tinc-up (autoif.c):
+   "<prefix>", "<prefix> via <nexthop>", or "<prefix> <nexthop>", optionally
+   followed by "metric <N>". Default metric is WINTUN_ROUTE_DEFAULT_METRIC so
+   same-prefix physical LAN routes always win when the host is on that LAN. */
+static void add_route(const NET_LUID *luid, const char *spec) {
+	char buf[256];
+	snprintf(buf, sizeof(buf), "%s", spec);
+
+	char *tokens[16];
+	int ntok = 0;
+	char *p = buf;
+
+	while(*p && ntok < 16) {
+		while(*p == ' ' || *p == '\t') {
+			p++;
+		}
+
+		if(!*p) {
+			break;
+		}
+
+		tokens[ntok++] = p;
+
+		while(*p && *p != ' ' && *p != '\t') {
+			p++;
+		}
+
+		if(*p) {
+			*p++ = 0;
+		}
+	}
+
+	if(ntok == 0) {
+		return;
+	}
+
+	char *prefix_tok = tokens[0];
+	const char *nexthop = NULL;
+	ULONG route_metric = WINTUN_ROUTE_DEFAULT_METRIC;
+	bool has_explicit_metric = false;
+
+	for(int i = 1; i < ntok; i++) {
+		if(!strcasecmp(tokens[i], "via") && i + 1 < ntok) {
+			nexthop = tokens[++i];
+		} else if(!strcasecmp(tokens[i], "metric") && i + 1 < ntok) {
+			char *end = NULL;
+			unsigned long m = strtoul(tokens[++i], &end, 10);
+
+			if(end && *end == '\0' && m <= 9999) {
+				route_metric = (ULONG)m;
+				has_explicit_metric = true;
+			} else {
+				logger(DEBUG_ALWAYS, LOG_WARNING, "Ignoring InterfaceRoute `%s': bad metric", spec);
+				return;
+			}
+		} else if(i == 1 && !nexthop && (strchr(tokens[i], '.') || strchr(tokens[i], ':'))) {
+			nexthop = tokens[i];
+		}
+	}
+
+	char *slash = strchr(prefix_tok, '/');
 
 	if(!slash) {
 		logger(DEBUG_ALWAYS, LOG_WARNING, "Ignoring InterfaceRoute `%s': no prefix length", spec);
@@ -360,9 +478,16 @@ static void add_route(const NET_LUID *luid, const char *spec) {
 	struct in_addr v4;
 	struct in6_addr v6;
 
-	if(inet_pton(AF_INET, buf, &v4) == 1) {
+	if(inet_pton(AF_INET, prefix_tok, &v4) == 1) {
 		if(prefix < 0 || prefix > 32) {
 			logger(DEBUG_ALWAYS, LOG_WARNING, "Ignoring InterfaceRoute `%s': bad prefix length", spec);
+			return;
+		}
+
+		if(!has_explicit_metric && wintun_route_hijacks_wider_physical_lan_v4(luid, ntohl(v4.s_addr), prefix)) {
+			logger(DEBUG_ALWAYS, LOG_WARNING,
+			       "Skipping InterfaceRoute `%s': narrower prefix would hijack active physical LAN IP or gateway",
+			       spec);
 			return;
 		}
 
@@ -377,7 +502,7 @@ static void add_route(const NET_LUID *luid, const char *spec) {
 			logger(DEBUG_ALWAYS, LOG_WARNING, "Ignoring InterfaceRoute `%s': bad nexthop", spec);
 			return;
 		}
-	} else if(inet_pton(AF_INET6, buf, &v6) == 1) {
+	} else if(inet_pton(AF_INET6, prefix_tok, &v6) == 1) {
 		if(prefix < 0 || prefix > 128) {
 			logger(DEBUG_ALWAYS, LOG_WARNING, "Ignoring InterfaceRoute `%s': bad prefix length", spec);
 			return;
@@ -402,11 +527,12 @@ static void add_route(const NET_LUID *luid, const char *spec) {
 	/* Documented gotcha, the same one set_interface_mtu() hits: for anything
 	   that is not a site prefix this must be 0, or the call is rejected. */
 	row.SitePrefixLength = 0;
+	row.Metric = route_metric;
 
 	DWORD r = CreateIpForwardEntry2(&row);
 
 	if(r == NO_ERROR || r == ERROR_OBJECT_ALREADY_EXISTS) {
-		logger(DEBUG_ALWAYS, LOG_INFO, "Route %s is on the tunnel adapter", spec);
+		logger(DEBUG_ALWAYS, LOG_INFO, "Route %s is on the tunnel adapter (metric %lu)", spec, (unsigned long)row.Metric);
 	} else {
 		logger(DEBUG_ALWAYS, LOG_ERR, "Could not add route %s: error %lu", spec, (unsigned long) r);
 	}
@@ -419,6 +545,8 @@ static void configure_routes(void) {
 	for(config_t *cfg = lookup_config(&config_tree, "InterfaceRoute"); cfg; cfg = lookup_config_next(&config_tree, cfg)) {
 		add_route(&luid, cfg->value);
 	}
+
+	address_routes_via_vpn_flush();
 }
 
 static bool setup_device(void) {

@@ -120,19 +120,19 @@ done
 [ "$up" = 1 ] || { log "FAIL the tunnel never came up"; compose logs; exit 1; }
 ok "the tunnel is up"
 
-# 1. the built-in tinc-up installed the route on the tinc interface
-if compose exec -T node1 ip route show "$LAN" 2>/dev/null | grep -c "dev $NET" >/dev/null; then
-	ok "InterfaceRoute is in node1's routing table, on the tinc interface"
+# 1. the built-in tinc-up installed the route on the tinc interface with default metric 1024
+if compose exec -T node1 ip route show "$LAN" 2>/dev/null | grep -q "dev $NET.*metric 1024"; then
+	ok "InterfaceRoute is in node1's routing table, on the tinc interface with metric 1024"
 else
-	bad "InterfaceRoute did not reach node1's routing table"
+	bad "InterfaceRoute did not reach node1's routing table with metric 1024"
 	compose exec -T node1 ip route || true
 fi
 
 # 1b. the same option written as "<prefix> <gateway>" (no `via') works too
-if compose exec -T node1 ip route show "$ALT" 2>/dev/null | grep -c "dev $NET" >/dev/null; then
-	ok "the \"<prefix> <gateway>\" spelling is installed as well"
+if compose exec -T node1 ip route show "$ALT" 2>/dev/null | grep -q "dev $NET.*metric 1024"; then
+	ok "the \"<prefix> <gateway>\" spelling is installed with metric 1024 as well"
 else
-	bad "the \"<prefix> <gateway>\" spelling did not reach the routing table"
+	bad "the \"<prefix> <gateway>\" spelling did not reach the routing table with metric 1024"
 fi
 
 # 2. and the LAN behind node2 is reachable through it
@@ -145,7 +145,7 @@ fi
 
 # 3. the negative control: tinc still knows the subnet, but without the system
 #    route nothing sends the packets to the tunnel.
-compose exec -T node1 ip route del "$LAN" >/dev/null 2>&1 || true
+compose exec -T node1 ip route del "$LAN" metric 1024 >/dev/null 2>&1 || true
 if compose exec -T node1 ping -c 2 -W 2 "$LAN_IP" >/dev/null 2>&1; then
 	bad "without the route node1 still reached the LAN -- this test proves nothing"
 else
@@ -158,6 +158,28 @@ if compose exec -T node1 tinc -c /etc/tincstack/tinc.yaml -n "$NET" dump subnets
 	ok "tinc knew $LAN belongs to node2 the whole time"
 else
 	bad "node1 never learned that node2 owns $LAN"
+fi
+
+# 5. overlapping local LAN safety: if node1 itself is attached to 192.168.5.0/24
+#    on a physical/local interface (kernel scope link, metric 0), the InterfaceRoute
+#    with metric 1024 coexists without hijacking local LAN traffic, and automatically
+#    resumes tunneling when node1 leaves that LAN.
+compose exec -T node1 sh -c "ip link add locallan type dummy && ip addr add 192.168.5.99/24 dev locallan && ip link set locallan up"
+compose exec -T node1 ip route replace "$LAN" via 10.79.0.2 dev "$NET" metric 1024
+if compose exec -T node1 ip route get "$LAN_IP" 2>/dev/null | grep -q "dev locallan"; then
+	ok "overlapping local LAN (metric 0) wins over tunnel InterfaceRoute (metric 1024)"
+else
+	bad "tunnel InterfaceRoute hijacked overlapping local LAN!"
+	compose exec -T node1 ip route show "$LAN" || true
+fi
+
+compose exec -T node1 ip link del locallan
+if compose exec -T node1 ip route get "$LAN_IP" 2>/dev/null | grep -q "dev $NET" \
+		&& compose exec -T node1 ping -c 2 -W 2 "$LAN_IP" >/dev/null 2>&1; then
+	ok "after leaving overlapping local LAN, tunnel InterfaceRoute (metric 1024) seamlessly takes over"
+else
+	bad "tunnel InterfaceRoute failed to take over after local LAN interface went down"
+	compose exec -T node1 ip route show "$LAN" || true
 fi
 
 if [ "$FAILED" = 0 ]; then

@@ -338,6 +338,7 @@ static void read_interpreter(void) {
 }
 
 bool setup_myself_reloadable(void) {
+	address_routes_via_vpn_flush();
 	read_interpreter();
 	setup_blocked_nodes();
 	setup_no_direct_nodes();
@@ -930,6 +931,7 @@ static bool add_listen_address(char *address, bool bindto) {
 		}
 
 		sock->bindto = bindto;
+		sock->local_udp_port = socket_local_port(udp_fd);
 		memcpy(&sock->sa, aip->ai_addr, aip->ai_addrlen);
 		listen_sockets++;
 	}
@@ -956,6 +958,7 @@ void device_enable(void) {
 		autoif_ensure_routes();
 	}
 
+	address_routes_via_vpn_flush();
 	environment_exit(&env);
 }
 
@@ -1368,6 +1371,7 @@ static bool setup_myself(void) {
 				free(hostname);
 			}
 
+			listen_socket[i].local_udp_port = socket_local_port(udp_fd);
 			memcpy(&listen_socket[i].sa, &sa, salen);
 		}
 	} else {
