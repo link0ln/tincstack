@@ -121,7 +121,7 @@ done
 ok "the tunnel is up"
 
 # 1. the built-in tinc-up installed the route on the tinc interface with default metric 1024
-if compose exec -T node1 ip route show "$LAN" 2>/dev/null | grep -q "dev $NET.*metric 1024"; then
+if compose exec -T node1 ip route show "$LAN" 2>/dev/null | grep -c "dev $NET.*metric 1024" >/dev/null; then
 	ok "InterfaceRoute is in node1's routing table, on the tinc interface with metric 1024"
 else
 	bad "InterfaceRoute did not reach node1's routing table with metric 1024"
@@ -129,7 +129,7 @@ else
 fi
 
 # 1b. the same option written as "<prefix> <gateway>" (no `via') works too
-if compose exec -T node1 ip route show "$ALT" 2>/dev/null | grep -q "dev $NET.*metric 1024"; then
+if compose exec -T node1 ip route show "$ALT" 2>/dev/null | grep -c "dev $NET.*metric 1024" >/dev/null; then
 	ok "the \"<prefix> <gateway>\" spelling is installed with metric 1024 as well"
 else
 	bad "the \"<prefix> <gateway>\" spelling did not reach the routing table with metric 1024"
@@ -166,7 +166,7 @@ fi
 #    resumes tunneling when node1 leaves that LAN.
 compose exec -T node1 sh -c "ip link add locallan type dummy && ip addr add 192.168.5.99/24 dev locallan && ip link set locallan up"
 compose exec -T node1 ip route replace "$LAN" via 10.79.0.2 dev "$NET" metric 1024
-if compose exec -T node1 ip route get "$LAN_IP" 2>/dev/null | grep -q "dev locallan"; then
+if compose exec -T node1 ip route get "$LAN_IP" 2>/dev/null | grep -c "dev locallan" >/dev/null; then
 	ok "overlapping local LAN (metric 0) wins over tunnel InterfaceRoute (metric 1024)"
 else
 	bad "tunnel InterfaceRoute hijacked overlapping local LAN!"
@@ -174,7 +174,7 @@ else
 fi
 
 compose exec -T node1 ip link del locallan
-if compose exec -T node1 ip route get "$LAN_IP" 2>/dev/null | grep -q "dev $NET" \
+if compose exec -T node1 ip route get "$LAN_IP" 2>/dev/null | grep -c "dev $NET" >/dev/null \
 		&& compose exec -T node1 ping -c 2 -W 2 "$LAN_IP" >/dev/null 2>&1; then
 	ok "after leaving overlapping local LAN, tunnel InterfaceRoute (metric 1024) seamlessly takes over"
 else

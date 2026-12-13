@@ -910,7 +910,7 @@ class TincVpnService : VpnService() {
               }
             }
             is State.Suspended -> {
-              val cfg = AnnouncedRoutes.apply(newBase, keptAnnounced, service.activePhysicalIpv4Subnets())
+              val cfg = AnnouncedRoutes.apply(newBase, keptAnnounced, activePhysicalIpv4Subnets())
               val fd = service.buildInterface(netName, cfg)
               if (fd != null) {
                 val old = tunFd
