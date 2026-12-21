@@ -192,3 +192,66 @@ def test_ssh_down_never_restarts_container(tmp_path):
         )
         assert rec["hard_restarts"] == []
     assert cmds == []
+
+
+def test_ping_or_service_crit_never_triggers_stage2_restart(tmp_path):
+    topo = _topo()
+    nodes = topo["nodes"]
+    state = vd.load_watch_state(tmp_path / "state.json")
+
+    ping_crit_nr = _healthy_node("router")
+    ping_crit_nr["issues"] = [
+        {"severity": "CRIT", "component": "ping", "node": "router", "message": "Ping router->windows (10.8.179.3): loss=100%"},
+        {"severity": "CRIT", "component": "service", "node": "router", "message": "Service '3proxy' is NOT listening"},
+    ]
+    assert vd.node_has_critical_failure(ping_crit_nr) is False
+
+    cmds = []
+    alerts = []
+    for t in (100.0, 200.0, 300.0, 400.0):
+        rec = vd.run_watch_iteration(
+            topo, nodes, None, True, state, now_ts=t,
+            gather_fn=lambda _n, _s, _a, _p: ([ping_crit_nr], [], vd.aggregate_issues([ping_crit_nr], [])),
+            run_node_fn=lambda _nc, cmd, _a, timeout=30.0: cmds.append(cmd) or (0, "", ""),
+            alert_fn=lambda _t, sub, _b: alerts.append(sub) or [],
+        )
+        assert rec["status"] == "UNHEALTHY"
+        assert rec["hard_restarts"] == []
+    assert cmds == []
+    assert len(alerts) == 1
+
+
+def test_check_sni_urls_supports_resolve_and_via_ssh(monkeypatch):
+    seen_local = []
+    seen_ssh = []
+
+    def fake_run_cmd(cmd, timeout=10.0):
+        seen_local.append(cmd)
+        return 0, "200 0.123", ""
+
+    def fake_run_on_node(node_cfg, cmd, agent_sock, timeout=12.0):
+        seen_ssh.append((node_cfg, cmd, agent_sock))
+        return 0, "200 0.045", ""
+
+    monkeypatch.setattr(vd, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(vd, "run_on_node", fake_run_on_node)
+
+    res = vd.check_sni_urls(
+        [
+            {"url": "https://portal.oneinfo.top/", "expect_code": 200},
+            {
+                "url": "https://edge.oneinfo.top/",
+                "expect_code": 200,
+                "via_ssh": "root@10.8.179.4",
+                "resolve": "edge.oneinfo.top:443:82.22.6.155",
+            },
+        ],
+        agent_sock="/tmp/fake-agent",
+    )
+    assert len(res) == 2
+    assert all(r["ok"] and r["code"] == 200 for r in res)
+    assert len(seen_local) == 1 and "https://portal.oneinfo.top/" in seen_local[0]
+    assert len(seen_ssh) == 1
+    assert seen_ssh[0][0]["ssh"] == "root@10.8.179.4"
+    assert "--resolve edge.oneinfo.top:443:82.22.6.155" in seen_ssh[0][1]
+    assert seen_ssh[0][2] == "/tmp/fake-agent"

@@ -19,6 +19,8 @@
 
 struct node_t;
 struct connection_t;
+struct outgoing_t;
+struct transport_t;
 struct vpn_packet_t;
 
 #define MAX_UPLINKS               8
@@ -123,6 +125,7 @@ bool multipath_pkt_is_latency_sensitive(const struct vpn_packet_t *pkt);
 uint8_t multipath_conn_health_score(const struct node_t *n, const struct connection_t *c, uint32_t best_rtt_us);
 uint8_t multipath_udp_path_score(const struct node_t *n, const struct node_path_t *p, uint32_t best_rtt_us);
 void multipath_record_dial_result(struct node_t *n, struct connection_t *c, bool ok);
+const struct transport_t *multipath_pick_secondary_transport(struct outgoing_t *outgoing);
 void multipath_handle_conn_degraded(struct node_t *n, struct connection_t *c);
 void multipath_step_auto_pacing(struct node_t *n);
 

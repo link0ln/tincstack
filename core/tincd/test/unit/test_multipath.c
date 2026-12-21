@@ -1340,6 +1340,59 @@ static void test_multipath_vpn_route_and_loop_suppression(void **state) {
 	now.tv_sec = saved_sec;
 }
 
+static void test_multipath_secondary_carrier_backoff_enforced(void **state) {
+	(void)state;
+	time_t saved_sec = now.tv_sec;
+	now.tv_sec = 50000;
+
+	node_t *n = new_node("peer_backoff");
+	connection_t *c = new_connection();
+	c->name = xstrdup("peer_backoff");
+	c->node = n;
+	c->status.active = true;
+	c->transport = transport_get(TRANSPORT_HTTPS);
+	assert_non_null(c->transport);
+	n->connection = c;
+	n->transports = TRANSPORT_BIT(TRANSPORT_HTTPS);
+	multipath_node_add_connection(n, c);
+
+	outgoing_t og = {0};
+	og.node = n;
+	og.from_config = true;
+
+	/* Before any failures, secondary transport picks https */
+	const transport_t *picked = multipath_pick_secondary_transport(&og);
+	assert_non_null(picked);
+	assert_int_equal(TRANSPORT_HTTPS, picked->id);
+
+	/* Record 1 failure -> 15s backoff; picker MUST return NULL until backoff expires */
+	multipath_record_dial_result(n, c, false);
+	assert_int_equal(1, n->mp_carrier_failures[TRANSPORT_HTTPS]);
+	assert_int_equal(now.tv_sec + 15, n->mp_carrier_backoff_until[TRANSPORT_HTTPS]);
+	assert_null(multipath_pick_secondary_transport(&og));
+
+	/* Still backed off at +14s */
+	now.tv_sec += 14;
+	assert_null(multipath_pick_secondary_transport(&og));
+
+	/* Backoff expires at +15s -> picker resumes returning https */
+	now.tv_sec += 1;
+	picked = multipath_pick_secondary_transport(&og);
+	assert_non_null(picked);
+	assert_int_equal(TRANSPORT_HTTPS, picked->id);
+
+	/* Success clears failure count and backoff */
+	multipath_record_dial_result(n, c, true);
+	assert_int_equal(0, n->mp_carrier_failures[TRANSPORT_HTTPS]);
+	assert_int_equal(0, n->mp_carrier_backoff_until[TRANSPORT_HTTPS]);
+
+	multipath_node_del_connection(n, c);
+	n->connection = NULL;
+	free_connection(c);
+	free_node(n);
+	now.tv_sec = saved_sec;
+}
+
 int main(void) {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_multipath_mode_parse_and_name),
@@ -1356,6 +1409,7 @@ int main(void) {
 		cmocka_unit_test(test_autoif_build_route_cmd_policy_tables),
 		cmocka_unit_test(test_route_drop_self_looped_outer_packet),
 		cmocka_unit_test(test_multipath_vpn_route_and_loop_suppression),
+		cmocka_unit_test(test_multipath_secondary_carrier_backoff_enforced),
 	};
 	return cmocka_run_group_tests(tests, NULL, NULL);
 }

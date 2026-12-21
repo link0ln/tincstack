@@ -168,6 +168,31 @@ static void drop_superfluous_outgoing_connection(void) {
 	}
 }
 
+static void cancel_unactivated_nonconfig_connections(void) {
+	for(;;) {
+		connection_t *victim = NULL;
+
+		for list_each(connection_t, c, &connection_list) {
+			if(c->outgoing && !c->outgoing->from_config && !c->edge && !c->status.active) {
+				victim = c;
+				break;
+			}
+		}
+
+		if(!victim) {
+			break;
+		}
+
+		outgoing_t *out = victim->outgoing;
+		victim->outgoing = NULL;
+		logger(DEBUG_CONNECTIONS, LOG_INFO, "Cancelled pending fallback connection to %s",
+		       (out->node && out->node->name) ? out->node->name : (victim->name ? victim->name : "peer"));
+		list_delete(&outgoing_list, out);
+		victim->status.no_tarpit = true;
+		terminate_connection(victim, false);
+	}
+}
+
 static void drop_superfluous_pending_connections(void) {
 	for list_each(outgoing_t, o, &outgoing_list) {
 		if(o->from_config) {
@@ -436,8 +461,6 @@ void do_fallback_autoconnect(void) {
 	bool blind_primary_fallback = false;
 
 	if(configured_active) {
-		drop_superfluous_pending_connections();
-
 		if(tier_gate_has_fallback_connect_to()) {
 			if(fallback_target_reachable()) {
 				fallback_unreachable_since = 0;
@@ -460,6 +483,9 @@ void do_fallback_autoconnect(void) {
 		}
 
 		if(!blind_primary_fallback) {
+			cancel_unactivated_nonconfig_connections();
+			drop_superfluous_pending_connections();
+
 			if(nc > 1) {
 				drop_unmanaged_fallback_connections(oldest_primary_active_at);
 			}
@@ -517,6 +543,30 @@ void do_fallback_autoconnect(void) {
 		}
 
 		logger(DEBUG_CONNECTIONS, LOG_INFO, "Fallback peer %s also unavailable; rotating candidate", o->node->name);
+
+		for(;;) {
+			connection_t *orphan = NULL;
+
+			for list_each(connection_t, c, &connection_list) {
+				if(c->outgoing == o) {
+					c->outgoing = NULL;
+
+					if(!c->edge && !c->status.active) {
+						orphan = c;
+					}
+
+					break;
+				}
+			}
+
+			if(!orphan) {
+				break;
+			}
+
+			orphan->status.no_tarpit = true;
+			terminate_connection(orphan, false);
+		}
+
 		list_delete_node(&outgoing_list, node);
 	}
 

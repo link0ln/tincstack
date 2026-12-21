@@ -3207,13 +3207,20 @@ static bool sockaddr_has_valid_family(const sockaddr_t *sa) {
 	return sa && sa->sa.sa_family != AF_UNSPEC && sa->sa.sa_family != AF_UNKNOWN && sa->sa.sa_family != 0;
 }
 
-static const transport_t *pick_secondary_transport(outgoing_t *outgoing) {
+const transport_t *multipath_pick_secondary_transport(outgoing_t *outgoing) {
 	node_t *n = outgoing->node;
 	transport_id_t cands[TRANSPORT_MAX];
 	int ncands = transport_pool_candidates(n, cands);
 
 	if(ncands <= 0) {
-		return n->connection->transport ? n->connection->transport : transport_current(outgoing);
+		const transport_t *fallback = n->connection->transport ? n->connection->transport : transport_current(outgoing);
+
+		if(fallback && fallback->id < TRANSPORT_TEST &&
+		                n->mp_carrier_backoff_until[fallback->id] > (now.tv_sec > 0 ? now.tv_sec : 1)) {
+			return NULL;
+		}
+
+		return fallback;
 	}
 
 	time_t cur_sec = now.tv_sec > 0 ? now.tv_sec : 1;
@@ -3256,7 +3263,7 @@ static const transport_t *pick_secondary_transport(outgoing_t *outgoing) {
 	}
 
 	if(!found_ready) {
-		return n->connection->transport ? n->connection->transport : transport_current(outgoing);
+		return NULL;
 	}
 
 	const transport_t *picked = transport_get(best_id);
@@ -3272,7 +3279,7 @@ static void dial_secondary_connection(outgoing_t *outgoing) {
 		return;
 	}
 
-	const transport_t *t = pick_secondary_transport(outgoing);
+	const transport_t *t = multipath_pick_secondary_transport(outgoing);
 
 	if(!t || !t->dial) {
 		return;
@@ -3544,8 +3551,10 @@ void multipath_maintain(void) {
 			       old_c->tcp_min_rtt_us / 1000.0, old_c->tcp_cwnd);
 		}
 
-		/* Recycle at most 1 genuinely collapsed/skewed ECMP secondary connection per cooldown
-		   (30s when all legs are degraded and best_cand == NULL, 60s otherwise). */
+		/* Recycle at most 1 genuinely collapsed/skewed ECMP secondary connection per 60s
+		   cooldown, ONLY when a genuinely healthy sibling exists (best_cand != NULL) and
+		   the carrier is not experiencing secondary dial failures / backoff (avoid killing
+		   scarce established sockets on SYN-filtered or uniformly policed links). */
 		bool we_maintain_pool = false;
 
 		for list_each(outgoing_t, og, &outgoing_list) {
@@ -3555,9 +3564,7 @@ void multipath_maintain(void) {
 			}
 		}
 
-		time_t recycle_cooldown = !best_cand ? 25 : 60;
-
-		if(we_maintain_pool && now.tv_sec - last_ecmp_recycle >= recycle_cooldown) {
+		if(best_cand && we_maintain_pool && now.tv_sec - last_ecmp_recycle >= 60) {
 			connection_t *worst = NULL;
 
 			for list_each(connection_t, cand, &n->connections) {
@@ -3565,9 +3572,13 @@ void multipath_maintain(void) {
 					continue;
 				}
 
-				bool cand_bad = best_cand
-				                ? connection_is_wan_degraded(cand, best_rtt, best_pacing, 30000)
-				                : (cand->tcp_degraded || connection_is_wan_degraded(cand, best_rtt, best_pacing, 30000));
+				if(cand->transport && cand->transport->id < TRANSPORT_TEST &&
+				                (n->mp_carrier_failures[cand->transport->id] > 0 ||
+				                 n->mp_carrier_backoff_until[cand->transport->id] > now.tv_sec)) {
+					continue;
+				}
+
+				bool cand_bad = connection_is_wan_degraded(cand, best_rtt, best_pacing, 30000);
 				time_t min_age = 45;
 
 				if(cand->activated_at > 0 && now.tv_sec - cand->activated_at >= min_age && cand_bad) {

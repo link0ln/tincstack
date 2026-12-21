@@ -400,8 +400,16 @@ def parse_os_probe(node: dict[str, Any], out_os: str, result: dict[str, Any]) ->
         )
         result["pings"].append({"label": lbl, "dst": p["dst"], "loss_pct": loss, "avg_ms": avg_ms, "ok": ok})
         if not ok:
+            if p.get("optional"):
+                sev = "INFO"
+            else:
+                cfg_sev = str(p.get("severity") or "").upper()
+                if cfg_sev in ("INFO", "WARN", "CRIT"):
+                    sev = "WARN" if (loss < 100.0 and cfg_sev == "CRIT") else cfg_sev
+                else:
+                    sev = "WARN" if loss < 100.0 else "CRIT"
             result["issues"].append({
-                "severity": "WARN" if loss < 100.0 else "CRIT",
+                "severity": sev,
                 "component": "ping",
                 "node": name,
                 "message": f"Ping {lbl} ({p['dst']}): loss={loss:.0f}% avg={avg_ms if avg_ms is not None else '-'}ms",
@@ -409,16 +417,28 @@ def parse_os_probe(node: dict[str, Any], out_os: str, result: dict[str, Any]) ->
             })
 
 
-def check_sni_urls(sni_urls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def check_sni_urls(sni_urls: list[dict[str, Any]], agent_sock: str | None = None) -> list[dict[str, Any]]:
     results = []
     for item in sni_urls:
         url = item["url"]
         expect = int(item.get("expect_code", 200))
+        curl_cmd = [
+            "curl", "--noproxy", "*", "-sS", "-o", "/dev/null",
+            "-w", "%{http_code} %{time_total}", "--max-time", "8",
+        ]
+        if item.get("resolve"):
+            curl_cmd.extend(["--resolve", str(item["resolve"])])
+        curl_cmd.append(url)
         t0 = time.monotonic()
-        rc, out, err = run_cmd(
-            ["curl", "--noproxy", "*", "-sS", "-o", "/dev/null", "-w", "%{http_code} %{time_total}", "--max-time", "8", url],
-            timeout=10.0,
-        )
+        if item.get("via_ssh"):
+            rc, out, err = run_on_node(
+                {"name": str(item.get("node") or "sni"), "ssh": str(item["via_ssh"])},
+                shlex.join(curl_cmd),
+                agent_sock,
+                timeout=12.0,
+            )
+        else:
+            rc, out, err = run_cmd(curl_cmd, timeout=10.0)
         dt = time.monotonic() - t0
         parts = out.strip().split()
         code = int(parts[0]) if parts and parts[0].isdigit() else 0
@@ -826,7 +846,7 @@ def gather_mesh_state(
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(len(nodes), 1)) as ex:
         futs = [ex.submit(collect_node, n, agent_sock, do_probe) for n in nodes]
         node_results = [f.result() for f in futs]
-    sni_results = check_sni_urls(sni_urls)
+    sni_results = check_sni_urls(sni_urls, agent_sock=agent_sock)
     return node_results, sni_results, aggregate_issues(node_results, sni_results)
 
 
@@ -844,7 +864,7 @@ def node_has_critical_failure(nr: dict[str, Any]) -> bool:
     if not nr.get("ssh_ok", True):
         return False
     for iss in nr.get("issues", []):
-        if iss.get("severity") == "CRIT":
+        if iss.get("severity") == "CRIT" and iss.get("component") not in ("ping", "service"):
             return True
     doc = nr.get("doctor") or {}
     if doc.get("status") in ("CRITICAL", "ERROR", "DOWN"):

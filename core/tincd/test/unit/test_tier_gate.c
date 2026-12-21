@@ -265,6 +265,7 @@ static void test_admission_and_probation_state_machine(void **state) {
 		now.tv_sec += 1;
 
 		if(ruvds->tier_probe_inflight) {
+			ruvds->tier_probe_tx_tv = now;
 			ruvds->tier_last_rtt_ms = 25;
 			tier_gate_on_pong(rc);
 		}
@@ -296,6 +297,68 @@ static void test_admission_and_probation_state_machine(void **state) {
 	exit_test_env();
 }
 
+static void test_fallback_cancels_unactivated_inflight_dial_on_primary_recovery(void **state) {
+	(void)state;
+	init_test_env("router");
+	set_config_opt("FallbackConnectTo", "euvds");
+	tier_gate_reload();
+
+	node_t *ruvds = new_node("ruvds3");
+	node_t *euvds = new_node("euvds");
+	ruvds->status.reachable = true;
+	euvds->status.reachable = true;
+	node_add(ruvds);
+	node_add(euvds);
+
+	/* Primary ConnectTo (ruvds3) is active with an edge */
+	outgoing_t *pri_out = xzalloc(sizeof(*pri_out));
+	pri_out->node = ruvds;
+	pri_out->from_config = true;
+	list_insert_tail(&outgoing_list, pri_out);
+
+	connection_t *pri_c = new_connection();
+	pri_c->name = xstrdup("ruvds3");
+	pri_c->node = ruvds;
+	pri_c->outgoing = pri_out;
+	pri_c->status.active = true;
+	pri_c->activated_at = now.tv_sec;
+	edge_t *pri_e = new_edge();
+	pri_c->edge = pri_e;
+	ruvds->connection = pri_c;
+	connection_add(pri_c);
+
+	/* Unactivated in-flight fallback dial to euvds (connecting, edge == NULL) */
+	outgoing_t *fb_out = xzalloc(sizeof(*fb_out));
+	fb_out->node = euvds;
+	fb_out->from_config = false;
+	fb_out->is_fallback = true;
+	list_insert_tail(&outgoing_list, fb_out);
+
+	connection_t *fb_c = new_connection();
+	fb_c->name = xstrdup("euvds");
+	fb_c->node = euvds;
+	fb_c->outgoing = fb_out;
+	fb_c->status.connecting = true;
+	fb_c->status.active = false;
+	fb_c->edge = NULL;
+	connection_add(fb_c);
+
+	reset_counters();
+	do_fallback_autoconnect();
+
+	/* Unactivated fallback dial must be terminated and removed from outgoing_list immediately */
+	assert_int_equal(1, (int)term_conn_calls);
+	assert_null(fb_c->outgoing);
+	assert_true(fb_c->status.no_tarpit);
+	assert_int_equal(1, outgoing_list.count);
+	assert_ptr_equal(pri_out, outgoing_list.head->data);
+
+	pri_c->edge = NULL;
+	free_edge(pri_e);
+	list_empty_list(&outgoing_list);
+	exit_test_env();
+}
+
 int main(void) {
 	const struct CMUnitTest tests[] = {
 		cmocka_unit_test(test_required_hold_backoff),
@@ -304,6 +367,7 @@ int main(void) {
 		cmocka_unit_test(test_quarantine_clear_threshold),
 		cmocka_unit_test(test_fallback_rank_and_cooldown),
 		cmocka_unit_test(test_admission_and_probation_state_machine),
+		cmocka_unit_test(test_fallback_cancels_unactivated_inflight_dial_on_primary_recovery),
 	};
 
 	return cmocka_run_group_tests(tests, NULL, NULL);
